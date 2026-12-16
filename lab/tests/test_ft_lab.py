@@ -1,4 +1,5 @@
 import csv
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -276,6 +277,49 @@ class DeviceTests(unittest.TestCase):
     def test_refresh_rates(self):
         out = "DisplayModeRecord{mode=1, fps=60.000004}\nDisplayModeRecord{mode=2, fps=90.0}\n"
         self.assertEqual(ft.refresh_rates(FakeAdb([("dumpsys display", out)])), [60, 90])
+
+
+class SyncTests(unittest.TestCase):
+    def _git(self, *a, cwd=None):
+        return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.remote = root / "remote.git"
+        self._git("init", "--bare", "--quiet", str(self.remote))
+        self.out = root / "lab_out"
+        (self.out / "info" / "20260101-000000").mkdir(parents=True)
+        (self.out / "info" / "20260101-000000" / "device.json").write_text(
+            '{"manufacturer": "samsung", "model": "SM-A045M"}', encoding="utf-8")
+        (self.out / "runs.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _files(self):
+        return self._git("--git-dir", str(self.remote), "ls-tree", "-r", "--name-only", "lab-results").split()
+
+    def test_device_tag_uses_model_not_serial(self):
+        self.assertEqual(ft.device_tag(self.out), "samsung_SM-A045M")
+
+    def test_first_sync_creates_branch_with_data(self):
+        self.assertTrue(ft.sync_results(self.out, str(self.remote), log=lambda m: None))
+        self.assertIn("data/samsung_SM-A045M/runs.csv", self._files())
+
+    def test_second_sync_adds_new_files_and_is_idempotent(self):
+        msgs = []
+        ft.sync_results(self.out, str(self.remote), log=msgs.append)
+        ft.sync_results(self.out, str(self.remote), log=msgs.append)
+        self.assertIn("Sin cambios nuevos para sincronizar.", msgs)
+        (self.out / "raw").mkdir()
+        (self.out / "raw" / "x.txt").write_text("dump", encoding="utf-8")
+        self.assertTrue(ft.sync_results(self.out, str(self.remote), log=lambda m: None))
+        self.assertIn("data/samsung_SM-A045M/raw/x.txt", self._files())
+        self.assertEqual(len(self._git("--git-dir", str(self.remote), "log", "--oneline", "lab-results").splitlines()), 2)
+
+    def test_missing_out_dir(self):
+        self.assertFalse(ft.sync_results(Path(self.tmp.name) / "nada", str(self.remote), log=lambda m: None))
 
 
 if __name__ == "__main__":

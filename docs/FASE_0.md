@@ -92,3 +92,18 @@ La carpeta `lab_out/` completa: `runs.csv`, `raw/` (los dumps crudos) e `info/`.
 - Es un solo celular de gama baja: sirve para validar el método, no para generalizar.
 - La herramienta mide con `adb`; la app futura usará Shizuku, que da los mismos permisos de shell.
 - `timestats` agrega una sobrecarga mínima y se desactiva al terminar cada medición.
+
+## Guardar y compartir los datos de cada prueba
+
+Todo lo que mide el laboratorio queda en `lab_out/` (`runs.csv`, volcados crudos en `raw/`, datos del celu en `info/`).
+Para que yo lo vea sin que copies nada, subilo al repo, a la rama aparte `lab-results` (no toca tu rama `main` ni tus archivos):
+
+```
+python3 lab/ft_lab.py sync                 # sube lab_out/ a data/<marca_modelo>/ en la rama lab-results
+python3 lab/ft_lab.py --sync measure ...   # cualquier comando, y al terminar sincroniza solo
+```
+
+- Hace falta correrlo desde un clon del repo (`git clone https://github.com/HADEES001/frame-tuner`) y tener Git con acceso a GitHub (sesion iniciada o token).
+- La carpeta se llama por marca y modelo; el numero de serie del celu no se sube.
+- Repetir `sync` es seguro: solo agrega lo nuevo.
+- Si no queres subir nada, `sync --no-push` hace solo el commit local de prueba.

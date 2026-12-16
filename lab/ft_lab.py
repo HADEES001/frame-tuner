@@ -782,6 +782,92 @@ def cmd_report(adb, args, out: Path) -> int:
 
 
 # --------------------------------------------------------------------------
+# Sincronizacion de resultados a GitHub (rama aparte, sin tocar tu trabajo)
+# --------------------------------------------------------------------------
+
+def _git(args: List[str], cwd: Optional[Path] = None) -> Tuple[int, str]:
+    proc = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None,
+                          capture_output=True, text=True)
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def device_tag(out: Path) -> str:
+    """Nombre de carpeta segun el modelo (de info/*/device.json); nunca usa el numero de serie."""
+    files = sorted((out / "info").glob("*/device.json")) if (out / "info").exists() else []
+    if files:
+        try:
+            d = json.loads(files[-1].read_text(encoding="utf-8"))
+            tag = _safe(f"{d.get('manufacturer', '')}_{d.get('model', '')}".strip("_"))
+            if tag:
+                return tag
+        except (ValueError, OSError):
+            pass
+    return "dispositivo"
+
+
+def sync_results(out: Path, remote: str, branch: str = "lab-results", push: bool = True,
+                 log: Callable[[str], None] = print) -> bool:
+    """Copia `out` a data/<modelo>/ en la rama `branch` del remoto (clon temporal). Idempotente."""
+    import shutil
+    import tempfile
+
+    if not out.exists():
+        log(f"No hay carpeta {out}: nada que sincronizar.")
+        return False
+    tmp = Path(tempfile.mkdtemp(prefix="ft_sync_"))
+    try:
+        repo = tmp / "repo"
+        rc, _ = _git(["clone", "--quiet", "--depth", "1", "--branch", branch, remote, str(repo)])
+        if rc != 0:  # la rama todavia no existe: arrancar una nueva y vacia
+            rc, msg = _git(["clone", "--quiet", "--depth", "1", remote, str(repo)])
+            if rc != 0:
+                # repo remoto vacio: clone devuelve 0 con aviso; si falla de verdad, informar
+                log(f"No pude clonar {remote}: {msg}")
+                return False
+            _git(["checkout", "--quiet", "--orphan", branch], repo)
+            _git(["rm", "-rfq", "."], repo)
+        dest = repo / "data" / device_tag(out)
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(out, dest, dirs_exist_ok=True)
+        _git(["add", "-A"], repo)
+        rc, status = _git(["status", "--porcelain"], repo)
+        if not status:
+            log("Sin cambios nuevos para sincronizar.")
+            return True
+        msg = f"Resultados {device_tag(out)} {_stamp()}"
+        rc, text = _git(["-c", "user.name=ft-lab", "-c", "user.email=ft-lab@localhost",
+                         "commit", "--quiet", "-m", msg], repo)
+        if rc != 0:
+            log(f"No pude hacer commit: {text}")
+            return False
+        if not push:
+            log(f"Commit local hecho (sin push): {msg}")
+            return True
+        rc, text = _git(["push", "--quiet", "origin", f"HEAD:refs/heads/{branch}"], repo)
+        if rc != 0:
+            log(f"No pude subir a {remote} (rama {branch}): {text}")
+            return False
+        log(f"Resultados subidos a la rama {branch} en data/{device_tag(out)}/")
+        return True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def default_remote() -> Optional[str]:
+    rc, url = _git(["remote", "get-url", "origin"], Path(__file__).resolve().parent)
+    return url if rc == 0 and url else None
+
+
+def cmd_sync(adb, args, out: Path) -> int:
+    remote = args.remote or default_remote()
+    if not remote:
+        print("No encontre el remoto del repo. Usa --remote <url> (ej: https://github.com/HADEES001/frame-tuner).")
+        return 1
+    ok = sync_results(out, remote, args.branch, push=not args.no_push)
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -791,6 +877,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--adb", default="adb", help="ruta del binario adb")
     p.add_argument("--out", default="lab_out", help="carpeta de resultados")
     p.add_argument("--yes", action="store_true", help="no pedir confirmaciones")
+    p.add_argument("--sync", action="store_true",
+                   help="al terminar el comando, subir lab_out/ a la rama lab-results del repo")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("info", help="datos del celu y soporte de Game Mode")
@@ -840,6 +928,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("report", help="resumen comparativo de runs.csv")
     s.add_argument("--csv")
     s.set_defaults(func=cmd_report)
+
+    s = sub.add_parser("sync", help="subir lab_out/ a la rama lab-results del repo")
+    s.add_argument("--remote", help="URL del repo (por defecto, el origin de este clon)")
+    s.add_argument("--branch", default="lab-results")
+    s.add_argument("--no-push", action="store_true", help="solo commit local (para probar)")
+    s.set_defaults(func=cmd_sync)
     return p
 
 
@@ -848,7 +942,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     out = Path(args.out)
     adb = Adb(args.serial, args.adb)
     try:
-        return args.func(adb, args, out)
+        code = args.func(adb, args, out)
+        if args.sync and args.command != "sync":
+            remote = default_remote()
+            if remote:
+                sync_results(out, remote)
+            else:
+                print("--sync: no encontre el remoto del repo; usa el comando `sync --remote <url>`.")
+        return code
     except ValueError as exc:
         print(f"Error: {exc}")
         return 2
