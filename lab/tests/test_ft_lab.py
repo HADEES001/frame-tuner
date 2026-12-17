@@ -334,6 +334,148 @@ class NoiseAndForegroundTests(unittest.TestCase):
             ft.wait_for_foreground(FakeAdb(), "com.x; reboot", 5, sleep=lambda _s: None)
 
 
+CPUINFO = """Load: 7.1 / 6.9 / 6.5
+CPU usage from 9000ms to 1000ms ago (2026-12-17 06:00:01.000 to 2026-12-17 06:00:09.000):
+  41% 2100/com.catsbit.oxidesurvivalisland: 30% user + 11% kernel / faults: 5000 minor
+  12% 800/system_server: 7.1% user + 4.9% kernel / faults: 900 minor
+  6.5% 900/com.termux: 5% user + 1.5% kernel / faults: 10 minor
+  3.2% 1200/com.whatsapp:service: 2% user + 1.2% kernel / faults: 40 minor
+  2% 300/surfaceflinger: 1% user + 1% kernel
+  +0.4% 3000/com.facebook.lite: 0.3% user + 0.1% kernel
+  70% TOTAL: 50% user + 20% kernel + 0% iowait + 0% softirq
+"""
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_parse_cpuinfo(self):
+        p = ft.parse_cpuinfo(CPUINFO)
+        self.assertEqual(p["window"], (9000, 1000))
+        self.assertAlmostEqual(p["total"], 70.0)
+        self.assertAlmostEqual(p["procs"]["com.catsbit.oxidesurvivalisland"], 41.0)
+        self.assertAlmostEqual(p["procs"]["com.whatsapp:service"], 3.2)
+        self.assertAlmostEqual(p["procs"]["com.facebook.lite"], 0.4)
+        self.assertNotIn("TOTAL", p["procs"])
+
+    def test_window_recent_filters_stale_samples(self):
+        self.assertTrue(ft.window_is_recent((9000, 1000), elapsed_s=10))
+        self.assertFalse(ft.window_is_recent((600000, 1000), elapsed_s=10))
+        self.assertFalse(ft.window_is_recent(None, elapsed_s=10))
+
+    def test_aggregate_dedupes_windows_and_averages(self):
+        a = ft.parse_cpuinfo(CPUINFO)
+        b = ft.parse_cpuinfo(CPUINFO.replace("9000ms to 1000ms", "19000ms to 11000ms").replace("41%", "45%"))
+        agg = ft.aggregate_cpu([a, a, b])
+        self.assertEqual(agg["n"], 2)
+        self.assertAlmostEqual(agg["avg"]["com.catsbit.oxidesurvivalisland"], 43.0)
+        self.assertAlmostEqual(agg["peak"]["com.catsbit.oxidesurvivalisland"], 45.0)
+
+    def test_report_separates_game_measurement_and_apps(self):
+        agg = ft.aggregate_cpu([ft.parse_cpuinfo(CPUINFO)])
+        text = ft.format_cpu_report(agg, "com.catsbit.oxidesurvivalisland", {"com.whatsapp", "com.facebook.lite", "com.termux"})
+        self.assertIn("El juego:                    41.0%", text)
+        self.assertIn("6.5%", text)           # nuestra medicion
+        self.assertIn("[app     ] com.whatsapp:service", text)
+        self.assertIn("[sistema ] system_server", text)
+
+    def test_report_without_samples(self):
+        self.assertIn("Sin muestras", ft.format_cpu_report(ft.aggregate_cpu([]), PKG, []))
+
+    def test_parse_thermal_temps(self):
+        text = ("Cached temperatures:\n\tTemperature{mValue=45.5, mType=0, mName=cpu0, mStatus=0}\n"
+                "\tTemperature{mValue=47.0, mType=0, mName=cpu1, mStatus=0}\n"
+                "\tTemperature{mValue=38.2, mType=3, mName=skin, mStatus=0}\n"
+                "\tTemperature{mValue=-1.0, mType=1, mName=gpu, mStatus=0}\n")
+        t = ft.parse_thermal_temps(text)
+        self.assertEqual(t, {"cpu": 47.0, "skin": 38.2, "gpu": -1.0})
+
+    def test_parse_run_spec_and_label(self):
+        self.assertEqual(ft.parse_run_spec("fps=30,clean"), (30, None, True))
+        self.assertEqual(ft.parse_run_spec("clean"), (None, None, True))
+        self.assertEqual(ft.parse_run_spec("downscale=0.7"), (None, 0.7, False))
+        self.assertEqual(ft.run_label(30, None, True), "fps30+clean")
+        self.assertEqual(ft.run_label(None, None, True), "clean")
+        self.assertEqual(ft.run_label(None, None, False), "baseline")
+        with self.assertRaises(ValueError):
+            ft.parse_run_spec("")
+        with self.assertRaises(ValueError):
+            ft.parse_run_spec("cpu=9")
+
+
+class CleanTests(unittest.TestCase):
+    def _adb(self):
+        pkgs = "\n".join(f"package:{p}" for p in [
+            PKG, "com.termux", "com.termux.api", "com.whatsapp", "com.facebook.lite",
+            "com.samsung.keyboard.x", "bad name; reboot",
+            "com.sec.android.app.clockpackage", "com.samsung.android.calendar",
+            "com.google.android.contactkeys", "com.samsung.android.dialer"])
+        return FakeAdb([
+            ("pm list packages -3", pkgs),
+            ("default_input_method", "com.samsung.keyboard.x/.Service"),
+        ])
+
+    def test_targets_exclude_game_termux_keyboard_keep_and_protected(self):
+        adb = self._adb()
+        self.assertEqual(ft.clean_targets(adb, PKG, keep=["com.whatsapp"]), ["com.facebook.lite"])
+        self.assertEqual(ft.clean_targets(adb, PKG), ["com.facebook.lite", "com.whatsapp"])
+
+    def test_clean_background_only_stops_targets(self):
+        adb = self._adb()
+        done = ft.clean_background(adb, PKG, log=lambda _m: None)
+        stops = [c for c in adb.commands if c.startswith("am force-stop")]
+        self.assertEqual(sorted(stops), ["am force-stop com.facebook.lite", "am force-stop com.whatsapp"])
+        self.assertEqual(done, ["com.facebook.lite", "com.whatsapp"])
+        self.assertTrue(any(c == "am kill-all" for c in adb.commands))
+        self.assertFalse(any(PKG in c or "termux" in c for c in stops))
+
+
+class SessionTests(unittest.TestCase):
+    def _rows(self, fps):
+        return [{"avg_fps": f, "p99_fps": 10, "stutter_pct_2x": 5, "temp_cpu_c": 40 + i, "battery_level": 80 - i}
+                for i, f in enumerate(fps)]
+
+    def test_summary_detects_drop(self):
+        s = ft.summarize_session(self._rows([50, 50, 49, 48, 40, 35, 33, 32]), window_s=60, edge_minutes=3)
+        self.assertLess(s["fps_change_pct"], -10)
+        self.assertEqual(s["temp_rise_c"], 7)
+        self.assertEqual(s["battery_drop_pct"], 7)
+        self.assertIn("CAE", ft.session_verdict(s))
+
+    def test_summary_stable(self):
+        s = ft.summarize_session(self._rows([45, 46, 45, 44, 45, 46]), window_s=60, edge_minutes=2)
+        self.assertIn("estable", ft.session_verdict(s))
+
+    def test_too_short(self):
+        self.assertIsNone(ft.summarize_session(self._rows([50, 50, 50])))
+        self.assertIn("demasiado corta", ft.session_verdict(None))
+
+    def test_run_session_writes_one_row_per_window(self):
+        dump = make_dump(make_layer_block(GAME_LAYER, 1000, 55.0, GOOGLE_HIST))
+        adb = FakeAdb([
+            ("timestats -dump", dump),
+            ("dumpsys battery", "level: 77\ntemperature: 331\n"),
+            ("thermalservice", "Thermal Status: 0\nTemperature{mValue=41.5, mType=0, mName=cpu, mStatus=0}"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = ft.run_session(adb, PKG, minutes=3, window_s=60, out=Path(tmp), label="t",
+                                  device={}, sleep=lambda _s: None, log=lambda _m: None)
+            self.assertEqual(len(rows), 3)
+            files = list(Path(tmp).glob("session_t_*.csv"))
+            self.assertEqual(len(files), 1)
+            with files[0].open(newline="", encoding="utf-8") as fh:
+                data = list(csv.DictReader(fh))
+            self.assertEqual(len(data), 3)
+            self.assertEqual(data[0]["temp_cpu_c"], "41.5")
+            self.assertEqual(data[0]["battery_level"], "77")
+
+    def test_run_session_stops_after_three_empty_windows(self):
+        adb = FakeAdb([("timestats -dump", make_dump())])
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = ft.run_session(adb, PKG, minutes=10, window_s=60, out=Path(tmp), label="t",
+                                  device={}, sleep=lambda _s: None, log=lambda _m: None)
+            self.assertEqual(rows, [])
+            self.assertEqual(len([c for c in adb.commands if "timestats -dump" in c]), 3)
+
+
 class SyncTests(unittest.TestCase):
     def _git(self, *a, cwd=None):
         return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, check=True).stdout

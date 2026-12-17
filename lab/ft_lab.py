@@ -29,7 +29,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 ALLOWED_FPS = (30, 40, 45, 60, 90, 120)
@@ -408,6 +408,16 @@ def _stamp() -> str:
     return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
+def append_row_fields(path: Path, fields: List[str], row: Dict[str, object]) -> None:
+    new = not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields)
+        if new:
+            writer.writeheader()
+        writer.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in fields})
+
+
 def append_row(path: Path, row: Dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     new = not path.exists()
@@ -707,6 +717,297 @@ def format_report(rows: List[Dict[str, str]], base_label: Optional[str] = None) 
 
 
 # --------------------------------------------------------------------------
+# Fase 1A: diagnostico de CPU, limpieza previa y sesiones largas
+# --------------------------------------------------------------------------
+
+CPU_HEADER_RE = re.compile(r"CPU usage from (\d+)ms to (\d+)ms ago")
+CPU_PROC_RE = re.compile(r"^\s*[+-]?([\d.]+)%\s+(\d+)/(\S+?):\s+([\d.]+)%\s+user\s+\+\s+([\d.]+)%\s+kernel")
+CPU_TOTAL_RE = re.compile(r"^\s*([\d.]+)%\s+TOTAL:")
+MEASUREMENT_PROCS = ("com.termux", "adbd")  # nuestra propia carga al medir desde el celu
+DEFAULT_KEEP_PREFIXES = ("com.termux",)
+# Nunca se cierran: force-stop cancela alarmas y recordatorios, y corta llamadas/mensajes.
+PROTECTED_KEYWORDS = ("clock", "alarm", "calendar", "dialer", "phone", "telecom", "contact", "sms", "mms", "messaging")
+
+
+def parse_cpuinfo(text: str) -> Dict[str, object]:
+    """Lee `dumpsys cpuinfo`: ventana de tiempo, total y % de CPU por proceso."""
+    window: Optional[Tuple[int, int]] = None
+    total: Optional[float] = None
+    procs: Dict[str, float] = {}
+    for line in text.splitlines():
+        m = CPU_HEADER_RE.search(line)
+        if m:
+            window = (int(m.group(1)), int(m.group(2)))
+            continue
+        m = CPU_TOTAL_RE.match(line)
+        if m:
+            total = float(m.group(1))
+            continue
+        m = CPU_PROC_RE.match(line)
+        if m:
+            name = m.group(3)
+            procs[name] = procs.get(name, 0.0) + float(m.group(1))
+    return {"window": window, "total": total, "procs": procs}
+
+
+def window_is_recent(window: Optional[Tuple[int, int]], elapsed_s: float, slack_s: float = 15.0) -> bool:
+    """La ventana de cpuinfo debe haber empezado despues de que arrancamos a diagnosticar."""
+    if window is None:
+        return False
+    return window[0] <= (elapsed_s + slack_s) * 1000
+
+
+def aggregate_cpu(samples: List[Dict[str, object]]) -> Dict[str, object]:
+    seen = set()
+    uniq: List[Dict[str, object]] = []
+    for smp in samples:
+        key = smp.get("window")
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        uniq.append(smp)
+    n = len(uniq)
+    names = set()
+    for smp in uniq:
+        names |= set(smp["procs"])  # type: ignore[arg-type]
+    avg = {nm: sum(smp["procs"].get(nm, 0.0) for smp in uniq) / n for nm in names} if n else {}  # type: ignore[union-attr]
+    peak = {nm: max(smp["procs"].get(nm, 0.0) for smp in uniq) for nm in names} if n else {}  # type: ignore[union-attr]
+    totals = [smp["total"] for smp in uniq if smp.get("total") is not None]
+    return {"n": n, "avg": avg, "peak": peak,
+            "total_avg": (sum(totals) / len(totals)) if totals else None}  # type: ignore[arg-type]
+
+
+def base_package(proc_name: str) -> str:
+    return proc_name.split(":")[0]
+
+
+def format_cpu_report(agg: Dict[str, object], package: str, third_party: Iterable[str], top: int = 10) -> str:
+    third = set(third_party)
+    avg: Dict[str, float] = agg["avg"]  # type: ignore[assignment]
+    peak: Dict[str, float] = agg["peak"]  # type: ignore[assignment]
+    total = agg["total_avg"]
+    if not agg["n"]:
+        return "Sin muestras validas de CPU."
+
+    def share(pred: Callable[[str], bool]) -> float:
+        return sum(v for k, v in avg.items() if pred(base_package(k)))
+
+    game = share(lambda b: b == package)
+    own = share(lambda b: b in MEASUREMENT_PROCS)
+    apps = share(lambda b: b in third and b != package and b not in MEASUREMENT_PROCS)
+    lines = [f"Muestras validas: {agg['n']}  |  % sobre el total de la CPU (todos los nucleos juntos)"]
+    lines.append(f"  CPU total usada (prom): {fmt(total) if total is not None else '?'}%")
+    lines.append(f"  El juego:                   {game:5.1f}%")
+    lines.append(f"  Nuestra medicion (Termux/adb): {own:5.1f}%   <- ruido que agregamos al medir desde el celu")
+    lines.append(f"  Otras apps instaladas:      {apps:5.1f}%   <- lo que la limpieza previa puede liberar")
+    if total is not None:
+        lines.append(f"  Sistema y resto:            {max(total - game - own - apps, 0.0):5.1f}%")
+    lines.append(f"\nTop {top} procesos (sin el juego):")
+    rows = sorted(((k, v) for k, v in avg.items() if base_package(k) != package), key=lambda kv: -kv[1])[:top]
+    for name, v in rows:
+        b = base_package(name)
+        tag = "medicion" if b in MEASUREMENT_PROCS else ("app" if b in third else "sistema")
+        lines.append(f"  {v:5.1f}% (pico {peak[name]:5.1f}%)  [{tag:<8}] {name}")
+    return "\n".join(lines)
+
+
+def read_meminfo(adb) -> Dict[str, int]:
+    rc, out = adb.shell("cat /proc/meminfo")
+    res: Dict[str, int] = {}
+    if rc != 0:
+        return res
+    for key in ("MemTotal", "MemAvailable"):
+        m = re.search(rf"{key}:\s+(\d+)\s*kB", out)
+        if m:
+            res[key] = int(m.group(1)) // 1024
+    return res
+
+
+def list_third_party(adb) -> List[str]:
+    rc, out = adb.shell("pm list packages -3")
+    names = [l.split(":", 1)[1].strip() for l in out.splitlines() if l.startswith("package:")] if rc == 0 else []
+    return [n for n in names if PKG_RE.match(n)]
+
+
+def clean_targets(adb, package: str, keep: Iterable[str] = ()) -> List[str]:
+    """Apps instaladas que se pueden cerrar: todas menos el juego, Termux, el teclado, alarmas/calendario/telefono y las que pidas conservar."""
+    validate_package(package)
+    keep_set = {package, *keep}
+    rc, ime = adb.shell("settings get secure default_input_method")
+    if rc == 0 and "/" in ime:
+        keep_set.add(ime.strip().split("/")[0])
+    return sorted(
+        p for p in list_third_party(adb)
+        if p not in keep_set and not p.startswith(DEFAULT_KEEP_PREFIXES)
+        and not any(k in p.lower() for k in PROTECTED_KEYWORDS)
+    )
+
+
+def clean_background(adb, package: str, keep: Iterable[str] = (), log: Callable[[str], None] = print) -> List[str]:
+    """Cierra (force-stop) las apps de fondo. No toca archivos ni datos; las apps se reabren al usarlas."""
+    targets = clean_targets(adb, package, keep)
+    for pkg in targets:
+        adb.shell(f"am force-stop {pkg}")
+    adb.shell("am kill-all")
+    log(f"  Limpieza previa: {len(targets)} apps cerradas.")
+    return targets
+
+
+def parse_run_spec(spec: str) -> Tuple[Optional[int], Optional[float], bool]:
+    """'fps=30,downscale=0.7,clean' -> (30, 0.7, True). 'clean' solo -> (None, None, True)."""
+    tokens = [t.strip() for t in spec.split(",") if t.strip()]
+    clean = "clean" in tokens
+    rest = ",".join(t for t in tokens if t != "clean")
+    fps, ds = parse_config_spec(rest) if rest else (None, None)
+    if fps is None and ds is None and not clean:
+        raise ValueError("Config vacia.")
+    return fps, ds, clean
+
+
+def run_label(fps: Optional[int], ds: Optional[float], clean: bool) -> str:
+    parts = [config_label(fps, ds)] if (fps is not None or ds is not None) else []
+    if clean:
+        parts.append("clean")
+    return "+".join(parts) or "baseline"
+
+
+TEMP_TYPES = {0: "cpu", 1: "gpu", 2: "battery", 3: "skin"}
+
+
+def parse_thermal_temps(text: str) -> Dict[str, float]:
+    """Temperaturas del servicio termico (CPU/GPU/bateria/piel) si el equipo las informa."""
+    res: Dict[str, float] = {}
+    for m in re.finditer(r"mValue=(-?[\d.]+),\s*mType=(\d+)", text):
+        kind = TEMP_TYPES.get(int(m.group(2)))
+        value = float(m.group(1))
+        if kind and value > -50:
+            res[kind] = max(res.get(kind, value), value)
+    return res
+
+
+def read_thermal_temps(adb) -> Dict[str, float]:
+    rc, out = adb.shell("dumpsys thermalservice")
+    return parse_thermal_temps(out) if rc == 0 else {}
+
+
+SESSION_FIELDS = [
+    "timestamp", "window", "minute", "avg_fps", "p50_fps", "p90_fps", "p99_fps", "stutter_pct_2x",
+    "total_frames", "temp_batt_c", "temp_cpu_c", "temp_gpu_c", "temp_skin_c", "thermal_status", "battery_level",
+]
+SESSION_SUMMARY_FIELDS = [
+    "timestamp", "label", "clean", "minutes", "windows", "fps_start", "fps_end", "fps_change_pct",
+    "avg_fps", "p99_fps", "stutter_pct_2x", "temp_rise_c", "battery_drop_pct", "device",
+]
+
+
+def _mean(values: List[float]) -> Optional[float]:
+    return sum(values) / len(values) if values else None
+
+
+def summarize_session(rows: List[Dict[str, object]], window_s: int = 60, edge_minutes: int = 5) -> Optional[Dict[str, object]]:
+    """Compara el inicio y el final de la sesion para detectar caidas de rendimiento."""
+    valid = [r for r in rows if r.get("avg_fps") is not None]
+    if len(valid) < 4:
+        return None
+    k = max(1, min(len(valid) // 3, int(edge_minutes * 60 / window_s)))
+    first, last = valid[:k], valid[-k:]
+    fps_start = _mean([float(r["avg_fps"]) for r in first])  # type: ignore[arg-type]
+    fps_end = _mean([float(r["avg_fps"]) for r in last])  # type: ignore[arg-type]
+    change = 100.0 * (fps_end - fps_start) / fps_start if fps_start else None  # type: ignore[operator]
+
+    def pick(r: Dict[str, object]) -> Optional[float]:
+        for key in ("temp_cpu_c", "temp_skin_c", "temp_batt_c"):
+            if r.get(key) is not None:
+                return float(r[key])  # type: ignore[arg-type]
+        return None
+
+    t0, t1 = pick(valid[0]), pick(valid[-1])
+    b0, b1 = valid[0].get("battery_level"), valid[-1].get("battery_level")
+    return {
+        "windows": len(valid),
+        "fps_start": fps_start,
+        "fps_end": fps_end,
+        "fps_change_pct": change,
+        "avg_fps": _mean([float(r["avg_fps"]) for r in valid]),  # type: ignore[arg-type]
+        "p99_fps": _mean([float(r["p99_fps"]) for r in valid if r.get("p99_fps") is not None]),  # type: ignore[arg-type]
+        "stutter_pct_2x": _mean([float(r["stutter_pct_2x"]) for r in valid if r.get("stutter_pct_2x") is not None]),  # type: ignore[arg-type]
+        "temp_rise_c": (t1 - t0) if (t0 is not None and t1 is not None) else None,
+        "battery_drop_pct": (b0 - b1) if (b0 is not None and b1 is not None) else None,  # type: ignore[operator]
+    }
+
+
+def session_verdict(summary: Optional[Dict[str, object]]) -> str:
+    if not summary or summary.get("fps_change_pct") is None:
+        return "Sesion demasiado corta para sacar conclusiones (hacen falta al menos 4 ventanas con datos)."
+    change = float(summary["fps_change_pct"])  # type: ignore[arg-type]
+    if change <= -10:
+        return f"El rendimiento CAE {abs(change):.1f}% entre el inicio y el final: posible estrangulamiento termico."
+    if change <= -3:
+        return f"Caida leve de {abs(change):.1f}% entre el inicio y el final."
+    return "Rendimiento estable durante toda la sesion."
+
+
+def run_session(
+    adb,
+    package: str,
+    minutes: float,
+    window_s: int,
+    out: Path,
+    label: str,
+    device: Dict[str, str],
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = print,
+) -> List[Dict[str, object]]:
+    """Mide ventanas consecutivas durante `minutes` y guarda una fila por ventana."""
+    validate_package(package)
+    total_windows = max(1, int(round(minutes * 60 / window_s)))
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"session_{_safe(label)}_{_stamp()}.csv"
+    rows: List[Dict[str, object]] = []
+    empty = 0
+    try:
+        for i in range(1, total_windows + 1):
+            m = measure(adb, package, window_s, sample_every=window_s, sleep=sleep, log=log)
+            temps = read_thermal_temps(adb)
+            s = m.stats
+            if s is None:
+                empty += 1
+                log(f"  [{i}/{total_windows}] sin datos del juego (esta en primer plano?)")
+                if empty >= 3:
+                    log("  3 ventanas seguidas sin datos: se corta la sesion.")
+                    break
+                continue
+            empty = 0
+            row: Dict[str, object] = {
+                "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+                "window": i,
+                "minute": round(i * window_s / 60, 1),
+                "avg_fps": None if s.avg_fps is None else round(s.avg_fps, 2),
+                "p50_fps": None if s.p50_fps is None else round(s.p50_fps, 2),
+                "p90_fps": None if s.p90_fps is None else round(s.p90_fps, 2),
+                "p99_fps": None if s.p99_fps is None else round(s.p99_fps, 2),
+                "stutter_pct_2x": None if s.stutter_pct_2x is None else round(s.stutter_pct_2x, 2),
+                "total_frames": s.total_frames,
+                "temp_batt_c": m.temp_end,
+                "temp_cpu_c": temps.get("cpu"),
+                "temp_gpu_c": temps.get("gpu"),
+                "temp_skin_c": temps.get("skin"),
+                "thermal_status": m.thermal_status_end,
+                "battery_level": read_battery(adb).get("level"),
+            }
+            rows.append(row)
+            append_row_fields(path, SESSION_FIELDS, row)
+            log(f"  [{i}/{total_windows}] min {row['minute']}: {fmt(s.avg_fps)} FPS | P99 {fmt(s.p99_fps)} | "
+                f"tirones {fmt(s.stutter_pct_2x)}% | bateria {fmt(m.temp_end)} C"
+                + (f" | CPU {fmt(temps.get('cpu'))} C" if "cpu" in temps else ""))
+    except KeyboardInterrupt:
+        log("\n  Sesion interrumpida: se resume lo medido hasta ahora.")
+    log(f"  Datos de la sesion en {path}")
+    return rows
+
+
+# --------------------------------------------------------------------------
 # Comandos
 # --------------------------------------------------------------------------
 
@@ -819,8 +1120,8 @@ def cmd_live_test(adb, args, out: Path) -> int:
 def cmd_restart_test(adb, args, out: Path) -> int:
     """Compara configuraciones reiniciando el juego en cada una (necesario para la resolucion)."""
     device = device_summary(adb)
-    specs = [parse_config_spec(s) for s in args.config]
-    plan: List[Optional[Tuple[Optional[int], Optional[float]]]] = [None] + list(specs)
+    specs = [parse_run_spec(s) for s in args.config]
+    plan: List[Optional[Tuple[Optional[int], Optional[float], bool]]] = [None] + list(specs)
     order = plan * args.repeat  # intercalado: A B C A B C ... reduce el sesgo por calentamiento
     print(f"Plan: {len(order)} mediciones de {args.seconds}s (+{args.warmup}s de calentamiento cada una).")
     try:
@@ -829,13 +1130,18 @@ def cmd_restart_test(adb, args, out: Path) -> int:
                 label, cfg_text = "baseline", ""
                 reset_config(adb, args.package, out)
             else:
-                fps, ds = item
-                label, cfg_text = config_label(fps, ds), ",".join(
-                    p for p in (f"fps={fps}" if fps else "", f"downscale={ds:g}" if ds else "") if p
+                fps, ds, clean = item
+                label = run_label(fps, ds, clean)
+                cfg_text = ",".join(
+                    p for p in (f"fps={fps}" if fps else "", f"downscale={ds:g}" if ds else "", "clean" if clean else "") if p
                 )
-                if not apply_config(adb, args.package, fps, ds, "performance", out):
+                if fps is None and ds is None:
+                    reset_config(adb, args.package, out)
+                elif not apply_config(adb, args.package, fps, ds, "performance", out):
                     print("  Se saltea esta configuracion.")
                     continue
+                if clean:
+                    clean_background(adb, args.package, args.keep or [])
             print(f"\n[{idx}/{len(order)}] {label}")
             if args.auto_restart:
                 adb.shell(f"am force-stop {args.package}")
@@ -953,6 +1259,112 @@ def cmd_sync(adb, args, out: Path) -> int:
     return 0 if ok else 1
 
 
+def cmd_diagnose(adb, args, out: Path) -> int:
+    """Mientras jugas, mide quien consume CPU (para saber si hay algo que liberar)."""
+    validate_package(args.package)
+    if args.wait_game:
+        if not _await_game(adb, args):
+            return 1
+    else:
+        confirm("Con el juego en una escena representativa, apreta Enter para diagnosticar.", args.yes)
+    third = set(list_third_party(adb))
+    mem0 = read_meminfo(adb)
+    folder = out / "diag" / _stamp()
+    folder.mkdir(parents=True, exist_ok=True)
+    adb.shell("dumpsys cpuinfo")  # primera lectura: deja la ventana lista y descarta lo viejo
+    started = time.time()
+    samples: List[Dict[str, object]] = []
+    n = 0
+    while time.time() - started < args.seconds:
+        time.sleep(args.interval)
+        _, text = adb.shell("dumpsys cpuinfo")
+        n += 1
+        (folder / f"cpuinfo_{n:02d}.txt").write_text(text, encoding="utf-8")
+        parsed = parse_cpuinfo(text)
+        if window_is_recent(parsed["window"], time.time() - started):  # type: ignore[arg-type]
+            samples.append(parsed)
+    _, top_text = adb.shell("top -b -n 1 -m 20")
+    (folder / "top.txt").write_text(top_text, encoding="utf-8")
+    mem1 = read_meminfo(adb)
+    agg = aggregate_cpu(samples)
+    report = format_cpu_report(agg, args.package, third)
+    if mem0 and mem1:
+        report += (f"\n\nRAM disponible: {mem0.get('MemAvailable', '?')} MB al inicio -> "
+                   f"{mem1.get('MemAvailable', '?')} MB al final (de {mem1.get('MemTotal', '?')} MB)")
+    (folder / "resumen.txt").write_text(report, encoding="utf-8")
+    print("\n" + report)
+    print(f"\nDatos guardados en {folder}")
+    return 0 if agg["n"] else 1
+
+
+def cmd_clean(adb, args, out: Path) -> int:
+    targets = clean_targets(adb, args.package, args.keep or [])
+    print(f"Se cerrarian {len(targets)} apps instaladas (no se tocan el juego, Termux, el teclado, el reloj/alarmas, el calendario ni el telefono):")
+    for t in targets:
+        print(f"  {t}")
+    if args.dry_run:
+        return 0
+    print("\nAviso: una app cerrada no recibe mensajes ni notificaciones hasta que la abras de nuevo "
+          "(por ejemplo WhatsApp). Usa --keep PAQUETE para conservar las que quieras.")
+    confirm("Apreta Enter para cerrarlas.", args.yes)
+    clean_background(adb, args.package, args.keep or [])
+    return 0
+
+
+def cmd_session(adb, args, out: Path) -> int:
+    validate_package(args.package)
+    device = device_summary(adb)
+    if args.clean:
+        print("Limpieza previa antes de empezar:")
+        clean_background(adb, args.package, args.keep or [])
+    if args.wait_game:
+        if not _await_game(adb, args):
+            return 1
+    else:
+        confirm("Abri el juego y jugalo normal durante toda la sesion. Apreta Enter para empezar.", args.yes)
+    print(f"Sesion '{args.label}': {args.minutes:g} min en ventanas de {args.window}s.")
+    rows = run_session(adb, args.package, args.minutes, args.window, out, args.label, device)
+    summary = summarize_session(rows, args.window)
+    print("\nResultado: " + session_verdict(summary))
+    if summary:
+        print(f"  FPS: {fmt(summary['fps_start'])} al inicio -> {fmt(summary['fps_end'])} al final "  # type: ignore[arg-type]
+              f"({summary['fps_change_pct']:+.1f}%) | promedio {fmt(summary['avg_fps'])}"  # type: ignore[arg-type,str-format]
+              f" | P99 {fmt(summary['p99_fps'])} | tirones {fmt(summary['stutter_pct_2x'])}%")  # type: ignore[arg-type]
+        if summary["temp_rise_c"] is not None:
+            print(f"  Temperatura: {summary['temp_rise_c']:+.1f} C durante la sesion")  # type: ignore[str-format]
+        if summary["battery_drop_pct"] is not None:
+            print(f"  Bateria: -{summary['battery_drop_pct']}% durante la sesion")
+        append_row_fields(out / "sessions.csv", SESSION_SUMMARY_FIELDS, {
+            "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+            "label": args.label, "clean": args.clean, "minutes": args.minutes,
+            "device": f"{device.get('manufacturer', '')} {device.get('model', '')}".strip(),
+            **{k: (round(v, 2) if isinstance(v, float) else v) for k, v in summary.items()},
+        })
+    return 0 if summary else 1
+
+
+def format_session_report(rows: List[Dict[str, str]]) -> str:
+    lines = [f"{'sesion':<18}{'clean':>6}{'min':>5}{'FPS ini':>9}{'FPS fin':>9}{'cambio':>9}{'prom':>7}"
+             f"{'P99':>6}{'tirones%':>10}{'dTemp':>7}{'bateria':>8}"]
+    for r in rows:
+        def f(key: str, d: int = 1) -> str:
+            v = _num(r.get(key))
+            return "-" if v is None else f"{v:.{d}f}"
+        lines.append(f"{r['label']:<18}{('si' if r.get('clean') == 'True' else 'no'):>6}{f('minutes', 0):>5}"
+                     f"{f('fps_start'):>9}{f('fps_end'):>9}{f('fps_change_pct'):>8}%{f('avg_fps'):>7}"
+                     f"{f('p99_fps'):>6}{f('stutter_pct_2x'):>10}{f('temp_rise_c'):>7}{f('battery_drop_pct'):>8}")
+    return "\n".join(lines)
+
+
+def cmd_session_report(adb, args, out: Path) -> int:
+    path = Path(args.csv) if args.csv else out / "sessions.csv"
+    if not path.exists():
+        print(f"No encontre {path}. Primero corre una sesion con: session PAQUETE")
+        return 1
+    print(format_session_report(load_rows(path)))
+    return 0
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
@@ -1009,7 +1421,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("restart-test", help="comparar configuraciones reiniciando el juego")
     s.add_argument("package")
     s.add_argument("--config", action="append", required=True,
-                   help="ej: fps=30  |  downscale=0.7  |  fps=30,downscale=0.7 (repetible)")
+                   help="ej: fps=30 | downscale=0.7 | fps=30,downscale=0.7 | clean | fps=30,clean (repetible)")
     s.add_argument("--seconds", type=int, default=60)
     s.add_argument("--warmup", type=int, default=20)
     s.add_argument("--repeat", type=int, default=2)
@@ -1018,6 +1430,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--auto-restart", action="store_true",
                    help="reinicia con am/monkey (solo sirve si el juego arranca directo en partida)")
     s.add_argument("--launch-wait", type=int, default=25)
+    s.add_argument("--keep", action="append", help="con la config 'clean': app a conservar (repetible)")
     s.set_defaults(func=cmd_restart_test)
 
     s = sub.add_parser("report", help="resumen comparativo de runs.csv")
@@ -1030,6 +1443,33 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--branch", default="lab-results")
     s.add_argument("--no-push", action="store_true", help="solo commit local (para probar)")
     s.set_defaults(func=cmd_sync)
+
+    s = sub.add_parser("diagnose", help="mientras jugas, ver quien consume CPU")
+    s.add_argument("package")
+    s.add_argument("--seconds", type=int, default=60)
+    s.add_argument("--interval", type=int, default=10)
+    _add_wait_options(s)
+    s.set_defaults(func=cmd_diagnose)
+
+    s = sub.add_parser("clean", help="cerrar las apps de fondo (limpieza previa)")
+    s.add_argument("package", help="el juego (no se cierra)")
+    s.add_argument("--keep", action="append", help="app a conservar (repetible)")
+    s.add_argument("--dry-run", action="store_true", help="solo mostrar que se cerraria")
+    s.set_defaults(func=cmd_clean)
+
+    s = sub.add_parser("session", help="sesion larga: FPS y temperatura minuto a minuto")
+    s.add_argument("package")
+    s.add_argument("--minutes", type=float, default=20)
+    s.add_argument("--window", type=int, default=60, help="segundos por ventana de medicion")
+    s.add_argument("--label", default="sesion")
+    s.add_argument("--clean", action="store_true", help="limpieza previa antes de empezar")
+    s.add_argument("--keep", action="append", help="app a conservar en la limpieza (repetible)")
+    _add_wait_options(s)
+    s.set_defaults(func=cmd_session)
+
+    s = sub.add_parser("session-report", help="comparar las sesiones guardadas")
+    s.add_argument("--csv")
+    s.set_defaults(func=cmd_session_report)
     return p
 
 
