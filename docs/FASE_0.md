@@ -1,4 +1,4 @@
-# Fase 0: guía de pruebas en un Samsung A04
+# Fase 0: guía de pruebas en un Samsung (A05 / A04)
 
 Objetivo: saber, con datos reales, si FrameTuner se puede hacer. Respondemos cuatro preguntas:
 
@@ -9,7 +9,7 @@ Objetivo: saber, con datos reales, si FrameTuner se puede hacer. Respondemos cua
 
 ## Qué necesitás
 
-- El celular de pruebas (Samsung A04) y una PC con Python 3.9+ y `adb` ([platform-tools](https://developer.android.com/tools/releases/platform-tools)) en el mismo Wi-Fi.
+- El celular de pruebas (Samsung; el usado hasta ahora es un A05, SM-A055M, Android 15) y una PC con Python 3.9+ y `adb` ([platform-tools](https://developer.android.com/tools/releases/platform-tools)) en el mismo Wi-Fi.
 - Un juego instalado que cargue bastante el celular (3D, con partidas o escenas repetibles).
 
 > Se recomienda correr la herramienta **desde una PC por Wi-Fi**. Si la corrés desde el propio celu (por ejemplo con Termux), la herramienta consume CPU y batería y distorsiona la medición.
@@ -31,7 +31,7 @@ Para encontrar el nombre de paquete del juego: `adb shell pm list packages -3`.
 python3 lab/ft_lab.py info com.ejemplo.juego
 ```
 
-Mirá la versión de Android y los avisos. Una advertencia importante: el **tope de FPS por intervención requiere Android 13**; en Android 12 solo existe en algunos equipos. Si el A04 está en Android 12, probablemente solo podamos probar la reducción de resolución. Con la pantalla de 60 Hz (a confirmar con `info`), los topes disponibles serían 60 y 30.
+Mirá la versión de Android y los avisos. Una advertencia importante: el **tope de FPS por intervención requiere Android 13**; en Android 12 solo existe en algunos equipos. En un equipo con Android 12 probablemente solo se pueda probar la reducción de resolución (en el A05 con Android 15 no aplica esta limitación). Con la pantalla de 60 Hz (a confirmar con `info`), los topes disponibles serían 60 y 30.
 
 ## 3. Condiciones de prueba (importan mucho)
 
@@ -84,7 +84,7 @@ La carpeta `lab_out/` completa: `runs.csv`, `raw/` (los dumps crudos) e `info/`.
 |---|---|
 | Se obtiene P99 del juego **y** al menos una palanca mejora P99 o temperatura más que la variación entre repeticiones | **Seguimos** con la app (Fase 1) |
 | Se mide y se aplica, pero no hay mejora | El juego está limitado por CPU o ya está estable. Probar otro juego y otro tipo de escena antes de concluir |
-| No se puede medir en el A04 | Ajustar el lector con el dump real; si sigue sin datos, evaluar otra fuente de medición |
+| No se puede medir en el celu de pruebas | Ajustar el lector con el dump real; si sigue sin datos, evaluar otra fuente de medición |
 | Los ajustes no aplican en Samsung | Probar en otra marca antes de descartar. El producto activaría la función solo en dispositivos donde se comprobó que anda |
 
 ## Limitaciones de esta fase
@@ -107,3 +107,33 @@ python3 lab/ft_lab.py --sync measure ...   # cualquier comando, y al terminar si
 - La carpeta se llama por marca y modelo; el numero de serie del celu no se sube.
 - Repetir `sync` es seguro: solo agrega lo nuevo.
 - Si no queres subir nada, `sync --no-push` hace solo el commit local de prueba.
+
+
+## Probar todo desde el propio celu (sin PC): Termux
+
+1. Instalar Termux desde GitHub o F-Droid (no la versión de Play Store). En Android 7+ usar el APK `android-7 ... universal`.
+2. En Termux: `pkg update`, luego `pkg install python git android-tools`, luego `git clone https://github.com/HADEES001/frame-tuner`. (Si `adb` da `CANNOT LINK EXECUTABLE`, correr `pkg upgrade`.)
+3. Activar Opciones de desarrollador y **Depuración inalámbrica** (con Wi-Fi). Poner Ajustes y Termux en **pantalla dividida**, tocar *Vincular con código* y correr `adb pair IP:PUERTO_DEL_CODIGO` (IP real, no `localhost`; el puerto cambia cada vez que se genera un código). Después `adb connect IP:PUERTO_PRINCIPAL` (el de la pantalla principal) y `adb devices` tiene que mostrar `device`.
+4. Activar el *wakelock* de Termux desde su notificación (necesita permiso de notificaciones).
+
+Limitación: medir desde el mismo celu agrega un poco de ruido. Sirve para saber si las intervenciones funcionan; las mediciones finas conviene repetirlas desde una PC.
+
+## Flujo recomendado (sin depender de `sleep`)
+
+El laboratorio espera solo a que abras el juego y te da unos segundos para llegar a la escena:
+
+```
+python3 lab/ft_lab.py --yes measure PAQUETE --seconds 40 --wait-game 120 --settle 30 --label baseline
+```
+
+Comparación repetida e intercalada (reinicia el juego solo; en cada vuelta tenés `--warmup` segundos para llegar a la escena):
+
+```
+python3 lab/ft_lab.py --yes restart-test PAQUETE --config fps=30 --config downscale=0.7 \
+    --auto-restart --launch-wait 60 --warmup 40 --seconds 40 --repeat 3 --cooldown 60
+python3 lab/ft_lab.py report
+```
+
+El `report` ahora muestra la variación entre repeticiones (`sd`) y un `veredicto` por config: `ruido`, `mejora`, `empeora` o `repetir` (faltan repeticiones). Las mediciones vacías (sin el juego en pantalla) ya no se guardan en `runs.csv`.
+
+Sobre las columnas: `tirones%` mide irregularidad (frames más lentos que el doble de la mediana), no FPS bajos; un juego parejo a 28 FPS puede tener pocos tirones.

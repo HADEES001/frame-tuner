@@ -23,6 +23,7 @@ import datetime as dt
 import json
 import re
 import shlex
+import statistics
 import subprocess
 import sys
 import time
@@ -309,6 +310,33 @@ class Measurement:
     charging: Optional[bool]
 
 
+def is_foreground(adb, package: str) -> bool:
+    """True si el paquete tiene el foco en pantalla (ventana enfocada o app enfocada)."""
+    rc, out = adb.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+    return rc == 0 and package in out
+
+
+def wait_for_foreground(
+    adb,
+    package: str,
+    timeout: int,
+    poll: float = 2.0,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Espera hasta `timeout` segundos a que el juego este en primer plano."""
+    validate_package(package)
+    waited = 0.0
+    while True:
+        if is_foreground(adb, package):
+            return True
+        if waited >= timeout:
+            log(f"  El juego no aparecio en primer plano tras {timeout}s.")
+            return False
+        sleep(poll)
+        waited += poll
+
+
 def measure(
     adb,
     package: str,
@@ -425,9 +453,11 @@ def record(
         "android_sdk": device.get("sdk", ""),
         "device": f"{device.get('manufacturer', '')} {device.get('model', '')}".strip(),
     }
-    append_row(out / "runs.csv", row)
+    if s is not None:
+        append_row(out / "runs.csv", row)
     log(summary_line(label, m))
     if s is None:
+        log("  Medicion vacia: no se guarda en runs.csv (el dump crudo queda en raw/).")
         log("  No encontre la capa del juego. Capas con mas frames en el dump:")
         for name, frames in m.top_layers:
             log(f"    {frames:>7}  {name}")
@@ -579,6 +609,10 @@ def load_rows(path: Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(fh))
 
 
+def _sd(values: List[float]) -> Optional[float]:
+    return statistics.stdev(values) if len(values) >= 2 else None
+
+
 def aggregate(rows: List[Dict[str, str]]) -> Dict[Tuple[str, str], Dict[str, Optional[float]]]:
     groups: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
     for row in rows:
@@ -597,6 +631,7 @@ def aggregate(rows: List[Dict[str, str]]) -> Dict[Tuple[str, str], Dict[str, Opt
         result[key] = {
             "n": float(len(items)),
             "avg_fps": mean("avg_fps"),
+            "sd_avg": _sd([v for v in (_num(r.get("avg_fps")) for r in items) if v is not None]),
             "p90_fps": mean("p90_fps"),
             "p99_fps": mean("p99_fps"),
             "stutter_pct_2x": mean("stutter_pct_2x"),
@@ -611,33 +646,62 @@ def _pct(value: Optional[float], base: Optional[float]) -> str:
     return f"{100.0 * (value - base) / base:+.1f}%"
 
 
-def format_report(rows: List[Dict[str, str]]) -> str:
+def pick_baseline(labels: List[str], requested: Optional[str] = None) -> Optional[str]:
+    """Etiqueta que se usa como base: la pedida, 'baseline', o la primera que contenga 'base'."""
+    if requested:
+        return requested if requested in labels else None
+    if "baseline" in labels:
+        return "baseline"
+    for label in labels:
+        if "base" in label.lower():
+            return label
+    return None
+
+
+def noise_verdict(s: Dict[str, Optional[float]], base: Dict[str, Optional[float]]) -> str:
+    """Compara el promedio de FPS contra la variacion que hay entre repeticiones (indicativo)."""
+    if s["avg_fps"] is None or base["avg_fps"] is None:
+        return "sin datos"
+    if (s["n"] or 0) < 2 or (base["n"] or 0) < 2:
+        return "repetir"
+    noise = max(s.get("sd_avg") or 0.0, base.get("sd_avg") or 0.0, 1.0)
+    diff = s["avg_fps"] - base["avg_fps"]
+    if abs(diff) <= 2 * noise:
+        return "ruido"
+    return "mejora" if diff > 0 else "empeora"
+
+
+def format_report(rows: List[Dict[str, str]], base_label: Optional[str] = None) -> str:
     stats = aggregate(rows)
     packages = list(dict.fromkeys(r["package"] for r in rows))
     lines: List[str] = []
     for pkg in packages:
         labels = list(dict.fromkeys(r["label"] for r in rows if r["package"] == pkg))
-        if "baseline" in labels:
-            labels.remove("baseline")
-            labels.insert(0, "baseline")
-        base = stats.get((pkg, "baseline"))
-        lines.append(f"\n{pkg}")
+        chosen = pick_baseline(labels, base_label)
+        if chosen:
+            labels.remove(chosen)
+            labels.insert(0, chosen)
+        base = stats.get((pkg, chosen)) if chosen else None
+        lines.append(f"\n{pkg}" + (f"   (base: {chosen})" if chosen else "   (sin base: usa --base ETIQUETA)"))
         lines.append(
-            f"{'config':<22}{'n':>3}{'prom':>8}{'P90':>8}{'P99':>8}{'tirones%':>10}"
-            f"{'dTemp':>8}{'prom vs base':>14}{'P99 vs base':>13}"
+            f"{'config':<22}{'n':>3}{'prom':>8}{'sd':>6}{'P90':>8}{'P99':>8}{'tirones%':>10}"
+            f"{'dTemp':>8}{'prom vs base':>14}{'P99 vs base':>13}  veredicto"
         )
         for label in labels:
             s = stats[(pkg, label)]
-            vs_avg = _pct(s["avg_fps"], base["avg_fps"]) if base and label != "baseline" else "-"
-            vs_p99 = _pct(s["p99_fps"], base["p99_fps"]) if base and label != "baseline" else "-"
+            is_base = label == chosen
+            vs_avg = _pct(s["avg_fps"], base["avg_fps"]) if base and not is_base else "-"
+            vs_p99 = _pct(s["p99_fps"], base["p99_fps"]) if base and not is_base else "-"
+            verdict = noise_verdict(s, base) if base and not is_base else ("(base)" if is_base else "-")
             lines.append(
-                f"{label:<22}{int(s['n'] or 0):>3}{fmt(s['avg_fps']):>8}{fmt(s['p90_fps']):>8}"
-                f"{fmt(s['p99_fps']):>8}{fmt(s['stutter_pct_2x']):>10}{fmt(s['delta_temp']):>8}"
-                f"{vs_avg:>14}{vs_p99:>13}"
+                f"{label:<22}{int(s['n'] or 0):>3}{fmt(s['avg_fps']):>8}{fmt(s['sd_avg']):>6}"
+                f"{fmt(s['p90_fps']):>8}{fmt(s['p99_fps']):>8}{fmt(s['stutter_pct_2x']):>10}"
+                f"{fmt(s['delta_temp']):>8}{vs_avg:>14}{vs_p99:>13}  {verdict}"
             )
     lines.append(
-        "\nOjo: con pocas repeticiones, diferencias chicas pueden ser ruido. "
-        "Compara contra la variacion entre repeticiones del mismo config."
+        "\nveredicto: 'ruido' = la diferencia es menor que la variacion entre repeticiones; "
+        "'repetir' = faltan repeticiones (hace falta n>=2 en la config y en la base). Es indicativo."
+        "\ntirones% = frames mas lentos que 2x la mediana (mide irregularidad, no FPS bajos)."
     )
     return "\n".join(lines)
 
@@ -674,9 +738,10 @@ def cmd_info(adb, args, out: Path) -> int:
     )
     rc, text = adb.shell("cmd game help")
     (folder / "cmd_game_help.txt").write_text(text, encoding="utf-8")
-    print(f"  `cmd game help`: {'ok' if rc == 0 and text.strip() else 'no disponible'}")
     rc, text = adb.shell("dumpsys game")
     (folder / "dumpsys_game.txt").write_text(text, encoding="utf-8")
+    game_manager = rc == 0 and "GameManagerService" in text
+    print(f"  Game Manager (Game Mode): {'disponible' if game_manager else 'no detectado'}")
     if args.package:
         validate_package(args.package)
         print(f"  game_overlay actual para {args.package}: {get_overlay(adb, args.package) or 'sin configurar'}")
@@ -689,9 +754,24 @@ def cmd_info(adb, args, out: Path) -> int:
     return 0
 
 
+def _await_game(adb, args) -> bool:
+    """Espera a que el juego este en primer plano y deja `--settle` segundos para llegar a la escena."""
+    print(f"Esperando que abras {args.package} (hasta {args.wait_game}s)...")
+    if not wait_for_foreground(adb, args.package, args.wait_game):
+        return False
+    if args.settle:
+        print(f"Juego detectado. Tenes {args.settle}s para llegar a la escena de prueba...")
+        time.sleep(args.settle)
+    return True
+
+
 def cmd_measure(adb, args, out: Path) -> int:
     device = device_summary(adb)
-    confirm("Con el juego en una escena representativa, apreta Enter para medir.", args.yes)
+    if args.wait_game:
+        if not _await_game(adb, args):
+            return 1
+    else:
+        confirm("Con el juego en una escena representativa, apreta Enter para medir.", args.yes)
     m = measure(adb, args.package, args.seconds, args.sample_every)
     record(m, args.label, args.config or "", out, device)
     return 0 if m.stats else 1
@@ -709,7 +789,11 @@ def cmd_reset(adb, args, out: Path) -> int:
 def cmd_live_test(adb, args, out: Path) -> int:
     """Mide A (base), aplica el tope SIN reiniciar, mide B, restaura y mide C."""
     device = device_summary(adb)
-    confirm("Abri el juego en una escena que cargue bien el celu y apreta Enter.", args.yes)
+    if args.wait_game:
+        if not _await_game(adb, args):
+            return 1
+    else:
+        confirm("Abri el juego en una escena que cargue bien el celu y apreta Enter.", args.yes)
     print("Medicion A: sin cambios")
     a = measure(adb, args.package, args.seconds, args.sample_every)
     record(a, "live-A-base", "", out, device)
@@ -756,7 +840,9 @@ def cmd_restart_test(adb, args, out: Path) -> int:
             if args.auto_restart:
                 adb.shell(f"am force-stop {args.package}")
                 adb.shell(f"monkey -p {args.package} -c android.intent.category.LAUNCHER 1")
-                time.sleep(args.launch_wait)
+                if not wait_for_foreground(adb, args.package, args.launch_wait):
+                    print("  Se saltea esta medicion: el juego no abrio.")
+                    continue
             else:
                 confirm("Cerra el juego del todo, abrilo de nuevo, entra a la escena de prueba y apreta Enter.", args.yes)
             print(f"  Calentamiento {args.warmup}s...")
@@ -777,7 +863,7 @@ def cmd_report(adb, args, out: Path) -> int:
     if not path.exists():
         print(f"No encontre {path}. Primero corre alguna medicion.")
         return 1
-    print(format_report(load_rows(path)))
+    print(format_report(load_rows(path), args.base))
     return 0
 
 
@@ -871,6 +957,13 @@ def cmd_sync(adb, args, out: Path) -> int:
 # CLI
 # --------------------------------------------------------------------------
 
+def _add_wait_options(sub_parser) -> None:
+    sub_parser.add_argument("--wait-game", type=int, default=0, metavar="SEG",
+                            help="esperar hasta SEG segundos a que abras el juego (en vez de usar sleep)")
+    sub_parser.add_argument("--settle", type=int, default=0, metavar="SEG",
+                            help="con --wait-game: segundos extra para llegar a la escena antes de medir")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ft_lab", description="FrameTuner Lab - Fase 0")
     p.add_argument("--serial", help="serie del dispositivo (adb -s)")
@@ -891,6 +984,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sample-every", type=int, default=10)
     s.add_argument("--label", default="manual")
     s.add_argument("--config", default="")
+    _add_wait_options(s)
     s.set_defaults(func=cmd_measure)
 
     s = sub.add_parser("apply", help="aplicar tope de FPS y/o reduccion de resolucion")
@@ -909,6 +1003,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fps", type=int, default=30)
     s.add_argument("--seconds", type=int, default=30)
     s.add_argument("--sample-every", type=int, default=10)
+    _add_wait_options(s)
     s.set_defaults(func=cmd_live_test)
 
     s = sub.add_parser("restart-test", help="comparar configuraciones reiniciando el juego")
@@ -927,6 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("report", help="resumen comparativo de runs.csv")
     s.add_argument("--csv")
+    s.add_argument("--base", help="etiqueta que se usa como base de comparacion")
     s.set_defaults(func=cmd_report)
 
     s = sub.add_parser("sync", help="subir lab_out/ a la rama lab-results del repo")

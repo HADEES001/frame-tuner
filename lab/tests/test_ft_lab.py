@@ -279,6 +279,61 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(ft.refresh_rates(FakeAdb([("dumpsys display", out)])), [60, 90])
 
 
+class NoiseAndForegroundTests(unittest.TestCase):
+    def _row(self, label, avg):
+        return {"package": PKG, "label": label, "avg_fps": avg, "p90_fps": 30, "p99_fps": 10,
+                "stutter_pct_2x": 5, "temp_start_c": 30, "temp_end_c": 31}
+
+    def test_verdict_needs_repetitions(self):
+        rows = [self._row("baseline", 47), self._row("fps30", 28)]
+        self.assertIn("repetir", ft.format_report(rows))
+
+    def test_verdict_noise_vs_real_difference(self):
+        rows = [self._row("baseline", 40), self._row("baseline", 44),
+                self._row("chico", 41), self._row("chico", 43),
+                self._row("grande", 20), self._row("grande", 22)]
+        lines = {l.split()[0]: l for l in ft.format_report(rows).splitlines() if l.startswith(("chico", "grande"))}
+        self.assertTrue(lines["chico"].rstrip().endswith("ruido"))
+        self.assertTrue(lines["grande"].rstrip().endswith("empeora"))
+
+    def test_baseline_picked_by_name_or_option(self):
+        rows = [self._row("base-restart", 40), self._row("base-restart", 42), self._row("tope", 30), self._row("tope", 31)]
+        self.assertIn("(base: base-restart)", ft.format_report(rows))
+        self.assertIn("(base: tope)", ft.format_report(rows, "tope"))
+        self.assertIn("sin base", ft.format_report([self._row("a", 1), self._row("b", 2)]))
+
+    def test_empty_measurement_is_not_recorded(self):
+        m = ft.Measurement(package=PKG, seconds=1, stats=None, raw_dump="x", top_layers=[("Termux", 40)],
+                           temp_start=None, temp_end=None, temp_max=None, thermal_status_end=None, charging=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            ft.record(m, "vacio", "", Path(tmp), {}, log=lambda _m: None)
+            self.assertFalse((Path(tmp) / "runs.csv").exists())
+            self.assertEqual(len(list((Path(tmp) / "raw").glob("*.txt"))), 1)
+
+    def test_is_foreground(self):
+        yes = FakeAdb([("mCurrentFocus", f"mCurrentFocus=Window{{1 u0 {PKG}/x.Main}}")])
+        no = FakeAdb([("mCurrentFocus", "mCurrentFocus=Window{1 u0 com.termux/x.Main}")])
+        self.assertTrue(ft.is_foreground(yes, PKG))
+        self.assertFalse(ft.is_foreground(no, PKG))
+
+    def test_wait_for_foreground_succeeds_after_polling(self):
+        answers = iter(["com.termux", "com.termux", PKG])
+        adb = FakeAdb([("mCurrentFocus", lambda: next(answers))])
+        sleeps = []
+        ok = ft.wait_for_foreground(adb, PKG, 30, poll=2, sleep=sleeps.append, log=lambda _m: None)
+        self.assertTrue(ok)
+        self.assertEqual(sleeps, [2, 2])
+
+    def test_wait_for_foreground_times_out(self):
+        adb = FakeAdb([("mCurrentFocus", "com.termux")])
+        ok = ft.wait_for_foreground(adb, PKG, 6, poll=2, sleep=lambda _s: None, log=lambda _m: None)
+        self.assertFalse(ok)
+
+    def test_wait_for_foreground_rejects_bad_package(self):
+        with self.assertRaises(ValueError):
+            ft.wait_for_foreground(FakeAdb(), "com.x; reboot", 5, sleep=lambda _s: None)
+
+
 class SyncTests(unittest.TestCase):
     def _git(self, *a, cwd=None):
         return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, check=True).stdout
