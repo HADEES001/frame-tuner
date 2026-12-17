@@ -22,7 +22,7 @@ Los "game boosters" suelen prometer sin probar: limpian RAM (que casi no cambia 
 | Un juego que declara soporte de Game Mode API ignora estas intervenciones | Documentado por Google |
 | Los comandos funcionan con permisos de shell (lo que dan adb y Shizuku) | **A comprobar** |
 | El tope de FPS aplica sin reiniciar el juego | **A comprobar** |
-| `dumpsys SurfaceFlinger --timestats` da P90/P99 del juego en un Samsung (A05/A04) | **Sí funciona** (ver [resultados](docs/RESULTADOS_FASE_0.md)) —  **A comprobar** |
+| `dumpsys SurfaceFlinger --timestats` da P90/P99 del juego en un Samsung (A05/A04) | **Sí funciona** (ver [resultados](docs/RESULTADOS_FASE_0.md)) |
 | Samsung (One UI) respeta estas intervenciones | **A comprobar** |
 
 ## Hoja de ruta
