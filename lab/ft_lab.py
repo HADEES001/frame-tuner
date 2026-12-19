@@ -849,21 +849,29 @@ def top_to_sample(parsed: Dict[str, object]) -> Dict[str, object]:
     return {"window": None, "total": parsed["busy"], "procs": procs}
 
 
+THREAD_MAX_PCT = 105.0  # un hilo no puede pasar de un nucleo (100%); mas es un artefacto de medicion
+
+
 def aggregate_threads(snapshots: List[Dict[str, object]]) -> List[Tuple[str, float, float]]:
-    """Por hilo: (nombre, % promedio de un nucleo, pico) entre las tomas; el mas ocupado primero."""
-    n = len(snapshots)
+    """Por hilo: (nombre, % promedio de un nucleo, pico) entre las tomas; el mas ocupado primero.
+    Se descartan las lecturas imposibles (> 105%): pasa con hilos que nacen y mueren durante la toma."""
     sums: Dict[str, float] = {}
+    counts: Dict[str, int] = {}
     peaks: Dict[str, float] = {}
     for snap in snapshots:
-        seen: Dict[str, float] = {}
         for tid, cpu, name in snap["rows"]:  # type: ignore[union-attr]
+            if cpu > THREAD_MAX_PCT:
+                continue
             key = f"{name}#{tid}"
-            seen[key] = cpu
-        for key, cpu in seen.items():
             sums[key] = sums.get(key, 0.0) + cpu
+            counts[key] = counts.get(key, 0) + 1
             peaks[key] = max(peaks.get(key, 0.0), cpu)
-    out = [(k, sums[k] / n, peaks[k]) for k in sums] if n else []
+    out = [(k, sums[k] / counts[k], peaks[k]) for k in sums]
     return sorted(out, key=lambda t: -t[1])
+
+
+def count_invalid_thread_readings(snapshots: List[Dict[str, object]]) -> int:
+    return sum(1 for snap in snapshots for _t, cpu, _n in snap["rows"] if cpu > THREAD_MAX_PCT)  # type: ignore[union-attr]
 
 
 def format_thread_report(threads: List[Tuple[str, float, float]], top: int = 6) -> str:
@@ -1427,6 +1435,9 @@ def cmd_diagnose(adb, args, out: Path) -> int:
     agg = aggregate_cpu(samples)
     report = format_cpu_report(agg, args.package, third)
     report += "\n\n" + format_thread_report(aggregate_threads(thread_snaps))
+    bad = count_invalid_thread_readings(thread_snaps)
+    if bad:
+        report += f"\n  ({bad} lecturas de hilos descartadas por pasar de un nucleo entero: hilos que nacen y mueren durante la toma)"
     report += "\n\n" + format_mem_report(mem0, mem1, elapsed)
     (folder / "resumen.txt").write_text(report, encoding="utf-8")
     print("\n" + report)

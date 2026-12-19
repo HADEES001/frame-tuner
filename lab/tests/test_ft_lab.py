@@ -569,6 +569,13 @@ class TopDiagnosticTests(unittest.TestCase):
         self.assertIn("Ningun hilo", ft.format_thread_report(ft.aggregate_threads([cool])))
         self.assertIn("no se pudieron leer", ft.format_thread_report([]))
 
+    def test_thread_readings_above_one_core_are_discarded(self):
+        snap = {"rows": [(1, 1110.0, "mali-utility-wo"), (2, 61.0, "UnityMain"), (3, 221.0, "mali-utility-wo")]}
+        threads = ft.aggregate_threads([snap])
+        self.assertEqual([k for k, _a, _p in threads], ["UnityMain#2"])
+        self.assertEqual(ft.count_invalid_thread_readings([snap]), 2)
+        self.assertIn("bastante cargado", ft.format_thread_report(threads))
+
     def test_pressure_parse_and_report(self):
         psi = "some avg10=7.50 avg60=3.20 avg300=1.00 total=123\nfull avg10=1.00 avg60=0.50 avg300=0.10 total=45\n"
         p = ft.parse_pressure(psi)
