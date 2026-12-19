@@ -723,7 +723,7 @@ def format_report(rows: List[Dict[str, str]], base_label: Optional[str] = None) 
 CPU_HEADER_RE = re.compile(r"CPU usage from (\d+)ms to (\d+)ms ago")
 CPU_PROC_RE = re.compile(r"^\s*[+-]?([\d.]+)%\s+(\d+)/(\S+?):\s+([\d.]+)%\s+user\s+\+\s+([\d.]+)%\s+kernel")
 CPU_TOTAL_RE = re.compile(r"^\s*([\d.]+)%\s+TOTAL:")
-MEASUREMENT_PROCS = ("com.termux", "adbd")  # nuestra propia carga al medir desde el celu
+MEASUREMENT_PROCS = ("com.termux", "adbd", "adb", "top", "python3", "sh")  # nuestra propia carga al medir desde el celu
 DEFAULT_KEEP_PREFIXES = ("com.termux",)
 # Nunca se cierran: force-stop cancela alarmas y recordatorios, y corta llamadas/mensajes.
 PROTECTED_KEYWORDS = ("clock", "alarm", "calendar", "dialer", "phone", "telecom", "contact", "sms", "mms", "messaging")
@@ -809,6 +809,135 @@ def format_cpu_report(agg: Dict[str, object], package: str, third_party: Iterabl
         b = base_package(name)
         tag = "medicion" if b in MEASUREMENT_PROCS else ("app" if b in third else "sistema")
         lines.append(f"  {v:5.1f}% (pico {peak[name]:5.1f}%)  [{tag:<8}] {name}")
+    return "\n".join(lines)
+
+
+TOP_CPU_RE = re.compile(r"(\d+)%cpu\b.*?(\d+)%idle")
+TOP_ROW_RE = re.compile(
+    r"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(-?\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+([A-Za-z])\s*([\d.]+)\s+([\d.]+)\s+(\S+)\s+(.+?)\s*$")
+
+
+def parse_top(text: str) -> Dict[str, object]:
+    """Lee `top -b`: usa la ULTIMA toma (la primera suele ser un acumulado). %CPU de cada fila: 100 = un nucleo entero."""
+    parts = text.split("Tasks:")
+    block = parts[-1] if len(parts) > 1 else text
+    cores = 1
+    idle: Optional[float] = None
+    m = TOP_CPU_RE.search(block)
+    if m:
+        cores = max(int(m.group(1)) // 100, 1)
+        idle = float(m.group(2))
+    rows: List[Tuple[int, float, str]] = []
+    for line in block.splitlines():
+        r = TOP_ROW_RE.match(line)
+        if r:
+            args = r.group(12).split()
+            name = args[0] if args else r.group(12)
+            if name.startswith("[") and not name.endswith("]") and len(args) > 1:
+                name = " ".join(args)
+            rows.append((int(r.group(1)), float(r.group(9)), name))
+    busy = ((cores * 100 - idle) / cores) if idle is not None else None
+    return {"cores": cores, "idle": idle, "busy": busy, "rows": rows}
+
+
+def top_to_sample(parsed: Dict[str, object]) -> Dict[str, object]:
+    """Convierte una toma de top al formato de aggregate_cpu: % sobre el total de la CPU (todos los nucleos)."""
+    cores = parsed["cores"]
+    procs: Dict[str, float] = {}
+    for _pid, cpu, name in parsed["rows"]:  # type: ignore[union-attr]
+        procs[name] = procs.get(name, 0.0) + cpu / cores  # type: ignore[operator]
+    return {"window": None, "total": parsed["busy"], "procs": procs}
+
+
+def aggregate_threads(snapshots: List[Dict[str, object]]) -> List[Tuple[str, float, float]]:
+    """Por hilo: (nombre, % promedio de un nucleo, pico) entre las tomas; el mas ocupado primero."""
+    n = len(snapshots)
+    sums: Dict[str, float] = {}
+    peaks: Dict[str, float] = {}
+    for snap in snapshots:
+        seen: Dict[str, float] = {}
+        for tid, cpu, name in snap["rows"]:  # type: ignore[union-attr]
+            key = f"{name}#{tid}"
+            seen[key] = cpu
+        for key, cpu in seen.items():
+            sums[key] = sums.get(key, 0.0) + cpu
+            peaks[key] = max(peaks.get(key, 0.0), cpu)
+    out = [(k, sums[k] / n, peaks[k]) for k in sums] if n else []
+    return sorted(out, key=lambda t: -t[1])
+
+
+def format_thread_report(threads: List[Tuple[str, float, float]], top: int = 6) -> str:
+    if not threads:
+        return "Hilos del juego: no se pudieron leer (mira top_hilos_*.txt)."
+    lines = ["Hilos del juego mas ocupados (100% = un nucleo entero):"]
+    for key, avg, peak in threads[:top]:
+        lines.append(f"  {avg:5.1f}% (pico {peak:5.1f}%)  {key}")
+    hot = threads[0][1]
+    if hot >= 85:
+        lines.append("  -> Un hilo esta casi al tope de un nucleo: compatible con limite de CPU de un solo hilo "
+                     "(hipotesis; falta confirmar con el cambio de frecuencias).")
+    elif hot >= 60:
+        lines.append("  -> Hay un hilo bastante cargado (60-85%): vigilar, no es concluyente.")
+    else:
+        lines.append("  -> Ningun hilo cerca del tope de un nucleo: no parece un limite de CPU de un solo hilo.")
+    return "\n".join(lines)
+
+
+def parse_pressure(text: str) -> Dict[str, float]:
+    """`/proc/pressure/memory`: devuelve some_avg10, some_avg60, full_avg10, full_avg60 (en %)."""
+    res: Dict[str, float] = {}
+    for line in text.splitlines():
+        m = re.match(r"(some|full)\s+avg10=([\d.]+)\s+avg60=([\d.]+)", line.strip())
+        if m:
+            res[f"{m.group(1)}_avg10"] = float(m.group(2))
+            res[f"{m.group(1)}_avg60"] = float(m.group(3))
+    return res
+
+
+def read_mem_state(adb) -> Dict[str, float]:
+    """Estado de memoria para el diagnostico: swap, presion (PSI) y contadores de paginas."""
+    state: Dict[str, float] = {}
+    rc, out = adb.shell("cat /proc/meminfo")
+    if rc == 0:
+        for key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+            m = re.search(rf"{key}:\s+(\d+)\s*kB", out)
+            if m:
+                state[key] = int(m.group(1)) / 1024.0
+    rc, out = adb.shell("cat /proc/pressure/memory")
+    if rc == 0:
+        state.update(parse_pressure(out))
+    rc, out = adb.shell("cat /proc/vmstat")
+    if rc == 0:
+        for key in ("pswpin", "pswpout", "pgmajfault"):
+            m = re.search(rf"^{key}\s+(\d+)", out, re.M)
+            if m:
+                state[key] = float(m.group(1))
+    return state
+
+
+def format_mem_report(before: Dict[str, float], after: Dict[str, float], seconds: float) -> str:
+    if not after:
+        return "Memoria: sin datos."
+    lines = ["Memoria:"]
+    if "MemAvailable" in after:
+        lines.append(f"  RAM disponible: {before.get('MemAvailable', float('nan')):.0f} MB al inicio -> "
+                     f"{after['MemAvailable']:.0f} MB al final (de {after.get('MemTotal', 0):.0f} MB)")
+    if "SwapTotal" in after and "SwapFree" in after:
+        used = after["SwapTotal"] - after["SwapFree"]
+        lines.append(f"  Swap usado: {used:.0f} MB de {after['SwapTotal']:.0f} MB")
+    if "some_avg60" in after:
+        lines.append(f"  Presion de memoria (PSI): algunos procesos esperando {after['some_avg10']:.1f}% (10s) / "
+                     f"{after['some_avg60']:.1f}% (60s); todos esperando {after.get('full_avg10', 0):.1f}% / {after.get('full_avg60', 0):.1f}%")
+        if max(after["some_avg10"], after["some_avg60"]) >= 5:
+            lines.append("  -> Hay presion de memoria sostenida (criterio propio: >= 5%). Cerrar apps de fondo podria ayudar.")
+        else:
+            lines.append("  -> Presion de memoria baja (criterio propio: < 5%).")
+    else:
+        lines.append("  Presion de memoria (PSI): este celu no la deja leer desde adb.")
+    if seconds > 0 and all(k in before and k in after for k in ("pswpin", "pswpout", "pgmajfault")):
+        lines.append(f"  Paginas por segundo durante la medicion: swap in {(after['pswpin'] - before['pswpin']) / seconds:.0f}, "
+                     f"swap out {(after['pswpout'] - before['pswpout']) / seconds:.0f}, "
+                     f"fallos mayores {(after['pgmajfault'] - before['pgmajfault']) / seconds:.0f}")
     return "\n".join(lines)
 
 
@@ -1260,7 +1389,7 @@ def cmd_sync(adb, args, out: Path) -> int:
 
 
 def cmd_diagnose(adb, args, out: Path) -> int:
-    """Mientras jugas, mide quien consume CPU (para saber si hay algo que liberar)."""
+    """Mientras jugas, mide quien consume CPU (con `top`, en vivo), el hilo mas cargado del juego y la memoria."""
     validate_package(args.package)
     if args.wait_game:
         if not _await_game(adb, args):
@@ -1268,29 +1397,37 @@ def cmd_diagnose(adb, args, out: Path) -> int:
     else:
         confirm("Con el juego en una escena representativa, apreta Enter para diagnosticar.", args.yes)
     third = set(list_third_party(adb))
-    mem0 = read_meminfo(adb)
     folder = out / "diag" / _stamp()
     folder.mkdir(parents=True, exist_ok=True)
-    adb.shell("dumpsys cpuinfo")  # primera lectura: deja la ventana lista y descarta lo viejo
+    rc, pid_out = adb.shell(f"pidof {args.package}")
+    pid = pid_out.split()[0] if rc == 0 and pid_out.split() and pid_out.split()[0].isdigit() else None
+    mem0 = read_mem_state(adb)
     started = time.time()
     samples: List[Dict[str, object]] = []
+    thread_snaps: List[Dict[str, object]] = []
     n = 0
-    while time.time() - started < args.seconds:
-        time.sleep(args.interval)
-        _, text = adb.shell("dumpsys cpuinfo")
+    while True:
+        # dos tomas separadas 3 s: la segunda es la lectura "en vivo"
+        _, text = adb.shell("top -b -n 2 -d 3 -m 25")
         n += 1
-        (folder / f"cpuinfo_{n:02d}.txt").write_text(text, encoding="utf-8")
-        parsed = parse_cpuinfo(text)
-        if window_is_recent(parsed["window"], time.time() - started):  # type: ignore[arg-type]
-            samples.append(parsed)
-    _, top_text = adb.shell("top -b -n 1 -m 20")
-    (folder / "top.txt").write_text(top_text, encoding="utf-8")
-    mem1 = read_meminfo(adb)
+        (folder / f"top_{n:02d}.txt").write_text(text, encoding="utf-8")
+        parsed = parse_top(text)
+        if parsed["rows"]:
+            samples.append(top_to_sample(parsed))
+        if pid and n % 2 == 1:
+            _, ttext = adb.shell(f"top -H -p {pid} -b -n 2 -d 3 -m 15")
+            (folder / f"top_hilos_{n:02d}.txt").write_text(ttext, encoding="utf-8")
+            tparsed = parse_top(ttext)
+            if tparsed["rows"]:
+                thread_snaps.append(tparsed)
+        if time.time() - started >= args.seconds:
+            break
+    elapsed = time.time() - started
+    mem1 = read_mem_state(adb)
     agg = aggregate_cpu(samples)
     report = format_cpu_report(agg, args.package, third)
-    if mem0 and mem1:
-        report += (f"\n\nRAM disponible: {mem0.get('MemAvailable', '?')} MB al inicio -> "
-                   f"{mem1.get('MemAvailable', '?')} MB al final (de {mem1.get('MemTotal', '?')} MB)")
+    report += "\n\n" + format_thread_report(aggregate_threads(thread_snaps))
+    report += "\n\n" + format_mem_report(mem0, mem1, elapsed)
     (folder / "resumen.txt").write_text(report, encoding="utf-8")
     print("\n" + report)
     print(f"\nDatos guardados en {folder}")
@@ -1444,10 +1581,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-push", action="store_true", help="solo commit local (para probar)")
     s.set_defaults(func=cmd_sync)
 
-    s = sub.add_parser("diagnose", help="mientras jugas, ver quien consume CPU")
+    s = sub.add_parser("diagnose", help="mientras jugas, ver quien consume CPU, el hilo mas cargado y la memoria")
     s.add_argument("package")
     s.add_argument("--seconds", type=int, default=60)
-    s.add_argument("--interval", type=int, default=10)
+    s.add_argument("--interval", type=int, default=10, help="(sin efecto; se mantiene por compatibilidad)")
     _add_wait_options(s)
     s.set_defaults(func=cmd_diagnose)
 

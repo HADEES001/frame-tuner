@@ -346,6 +346,19 @@ CPU usage from 9000ms to 1000ms ago (2026-12-17 06:00:01.000 to 2026-12-17 06:00
 """
 
 
+TOP_REAL = """Tasks: 781 total,   2 running, 779 sleeping,   0 stopped,   0 zombie
+  Mem:  3749312K total,  3641240K used,   108072K free,      960K buffers
+ Swap:  4194300K total,  1921492K used,  2272808K free,   700024K cached
+800%cpu 245%user   0%nice 111%sys 411%idle   0%iow  29%irq   5%sirq   0%host
+  PID USER         PR  NI VIRT  RES  SHR S[%CPU] %MEM     TIME+ ARGS
+11450 u0_a181      10 -10  40G 1.2G 512M S  157  34.5   2:17.99 com.catsbit.oxidesurvivalisland
+ 1122 audioserver  20   0 3.0G  12M 7.6M S 89.4   0.3 2305:27.90 android.hardware.audio.service-aidl.mediatek
+12229 shell        20   0 2.0G 4.5M 3.6M R 42.1   0.1   0:00.14 top -b -n 1 -m 20
+ 1171 system       -3  -8 3.7G  22M  15M S 18.4   0.5 1326:25.23 surfaceflinger
+   81 root         20   0    0    0    0 S 13.1   0.0 405:37.58 [kswapd0]
+  193 root         RT   0    0    0    0 S  2.6   0.0  82:48.12 [signal_fence]
+"""
+
 class DiagnosticTests(unittest.TestCase):
     def test_parse_cpuinfo(self):
         p = ft.parse_cpuinfo(CPUINFO)
@@ -517,6 +530,87 @@ class SyncTests(unittest.TestCase):
 
     def test_missing_out_dir(self):
         self.assertFalse(ft.sync_results(Path(self.tmp.name) / "nada", str(self.remote), log=lambda m: None))
+
+
+class TopDiagnosticTests(unittest.TestCase):
+    def test_parse_top_real_samsung_output(self):
+        p = ft.parse_top(TOP_REAL)
+        self.assertEqual(p["cores"], 8)
+        self.assertAlmostEqual(p["idle"], 411.0)
+        self.assertAlmostEqual(p["busy"], (800 - 411) / 8)
+        names = {name: cpu for _pid, cpu, name in p["rows"]}
+        self.assertAlmostEqual(names["com.catsbit.oxidesurvivalisland"], 157.0)
+        self.assertAlmostEqual(names["android.hardware.audio.service-aidl.mediatek"], 89.4)
+        self.assertAlmostEqual(names["top"], 42.1)
+        self.assertIn("[kswapd0]", names)
+        self.assertIn("[signal_fence]", names)
+
+    def test_parse_top_uses_last_snapshot(self):
+        first = TOP_REAL.replace("157", " 10")
+        p = ft.parse_top(first + TOP_REAL)
+        names = {name: cpu for _pid, cpu, name in p["rows"]}
+        self.assertAlmostEqual(names["com.catsbit.oxidesurvivalisland"], 157.0)
+
+    def test_top_sample_is_percent_of_total_and_feeds_report(self):
+        smp = ft.top_to_sample(ft.parse_top(TOP_REAL))
+        self.assertAlmostEqual(smp["procs"]["com.catsbit.oxidesurvivalisland"], 157.0 / 8)
+        agg = ft.aggregate_cpu([smp])
+        text = ft.format_cpu_report(agg, "com.catsbit.oxidesurvivalisland", set())
+        self.assertIn("El juego:", text)
+        self.assertIn("19.6%", text)
+        self.assertIn("[medicion] top", text)  # nuestra propia lectura no se cuenta como sistema
+
+    def test_thread_report_flags_hot_thread(self):
+        snap = {"rows": [(1, 92.0, "UnityMain"), (2, 10.0, "RenderThread")]}
+        text = ft.format_thread_report(ft.aggregate_threads([snap, snap]))
+        self.assertIn("UnityMain#1", text)
+        self.assertIn("casi al tope", text)
+        cool = {"rows": [(1, 30.0, "UnityMain")]}
+        self.assertIn("Ningun hilo", ft.format_thread_report(ft.aggregate_threads([cool])))
+        self.assertIn("no se pudieron leer", ft.format_thread_report([]))
+
+    def test_pressure_parse_and_report(self):
+        psi = "some avg10=7.50 avg60=3.20 avg300=1.00 total=123\nfull avg10=1.00 avg60=0.50 avg300=0.10 total=45\n"
+        p = ft.parse_pressure(psi)
+        self.assertAlmostEqual(p["some_avg10"], 7.5)
+        self.assertAlmostEqual(p["full_avg60"], 0.5)
+        before = {"MemAvailable": 1026.0, "pswpin": 100.0, "pswpout": 200.0, "pgmajfault": 1000.0}
+        after = {"MemAvailable": 742.0, "MemTotal": 3661.0, "SwapTotal": 4096.0, "SwapFree": 2200.0,
+                 "pswpin": 400.0, "pswpout": 800.0, "pgmajfault": 1600.0, **p}
+        text = ft.format_mem_report(before, after, 60)
+        self.assertIn("presion de memoria sostenida", text)
+        self.assertIn("Swap usado: 1896 MB", text)
+        self.assertIn("swap out 10", text)
+
+    def test_mem_report_without_psi(self):
+        text = ft.format_mem_report({}, {"MemAvailable": 700.0, "MemTotal": 3600.0}, 60)
+        self.assertIn("no la deja leer", text)
+
+    def test_read_mem_state_tolerates_missing_files(self):
+        adb = FakeAdb([("/proc/meminfo", "MemTotal: 3749312 kB\nMemAvailable: 1050000 kB\nSwapTotal: 4194300 kB\nSwapFree: 2272808 kB\n"),
+                       ("/proc/pressure/memory", (1, "No such file")),
+                       ("/proc/vmstat", "pswpin 5\npswpout 6\npgmajfault 7\n")])
+        st = ft.read_mem_state(adb)
+        self.assertAlmostEqual(st["SwapFree"], 2272808 / 1024.0)
+        self.assertNotIn("some_avg10", st)
+        self.assertEqual(st["pgmajfault"], 7.0)
+
+    def test_diagnose_end_to_end_with_fake_adb(self):
+        import argparse
+        import tempfile
+        adb = FakeAdb([("pidof", "11450\n"), ("top -H", TOP_REAL), ("top -b", TOP_REAL),
+                       ("pm list packages -3", "package:com.catsbit.oxidesurvivalisland\npackage:com.whatsapp\n"),
+                       ("/proc/meminfo", "MemTotal: 3749312 kB\nMemAvailable: 1050000 kB\n"),
+                       ("/proc/pressure/memory", (1, "")), ("/proc/vmstat", "")])
+        args = argparse.Namespace(package="com.catsbit.oxidesurvivalisland", seconds=0, interval=10,
+                                  wait_game=0, settle=0, yes=True)
+        with tempfile.TemporaryDirectory() as d:
+            rc = ft.cmd_diagnose(adb, args, Path(d))
+            self.assertEqual(rc, 0)
+            files = sorted(p.name for p in next((Path(d) / "diag").iterdir()).iterdir())
+        self.assertIn("resumen.txt", files)
+        self.assertIn("top_01.txt", files)
+        self.assertIn("top_hilos_01.txt", files)
 
 
 if __name__ == "__main__":

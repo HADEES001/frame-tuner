@@ -18,14 +18,13 @@ Reemplazá `PAQUETE` por el del juego (en el A05 de prueba: `com.catsbit.oxidesu
 python3 lab/ft_lab.py --yes diagnose PAQUETE --seconds 60 --wait-game 120 --settle 30
 ```
 
-Abrí el juego y entrá a la escena. El resumen separa:
+Abrí el juego y entrá a la escena. Tarda unos 90 segundos de medición, después de la espera. Lee la CPU con `top` en vivo (en el A05, `dumpsys cpuinfo` devuelve datos atrasados, por eso ya no se usa). El resumen trae:
 
-- **El juego**: su consumo de CPU.
-- **Nuestra medición** (Termux/adb): el ruido que agregamos al medir desde el celu.
-- **Otras apps instaladas**: lo que la limpieza previa podría liberar.
-- **Sistema y resto**, más el top de procesos y la RAM disponible.
+- **CPU por categoría**: el juego, nuestra medición (Termux/adb/top), otras apps instaladas y sistema, como % del total de la CPU.
+- **Hilos del juego**: si un hilo está casi al tope de un núcleo (>= 85 %), es compatible con un límite de CPU de un solo hilo. Es una hipótesis, no una prueba.
+- **Memoria**: RAM disponible, swap usado, presión de memoria (PSI, si el celu la deja leer) y páginas por segundo de swap durante la medición.
 
-Lectura: si "otras apps" es chico (por ejemplo, menos de 3-4 %), la limpieza previa casi no puede ayudar y el paso 2 va a dar `ruido`.
+Lectura: si "otras apps" es chico (menos de 3-4 %) la limpieza previa casi no libera CPU, pero igual puede liberar RAM; mirá la sección de memoria antes de descartar el paso 2.
 
 ## Paso 2. Limpieza previa contra base (≈ 35 minutos)
 
