@@ -411,6 +411,12 @@ def _stamp() -> str:
 def append_row_fields(path: Path, fields: List[str], row: Dict[str, object]) -> None:
     new = not path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not new:
+        with path.open(newline="", encoding="utf-8") as fh:
+            header = fh.readline().strip().split(",")
+        if header != fields:  # el formato cambio: se conserva el archivo viejo aparte
+            path.rename(path.with_name(f"{path.stem}.viejo-{_stamp()}{path.suffix}"))
+            new = True
     with path.open("a", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         if new:
@@ -1031,11 +1037,92 @@ def read_thermal_temps(adb) -> Dict[str, float]:
 SESSION_FIELDS = [
     "timestamp", "window", "minute", "avg_fps", "p50_fps", "p90_fps", "p99_fps", "stutter_pct_2x",
     "total_frames", "temp_batt_c", "temp_cpu_c", "temp_gpu_c", "temp_skin_c", "thermal_status", "battery_level",
+    "cpu_big_pct", "cpu_little_pct", "cpu_big_mhz", "mem_avail_mb", "swap_used_mb", "psi_some_avg10",
+    "swap_out_pps", "major_faults_ps",
 ]
+# Variables cuyo cambio entre el inicio y el final de la sesion se compara con la caida de FPS.
+TREND_KEYS = ["cpu_big_pct", "cpu_little_pct", "temp_cpu_c", "temp_skin_c", "mem_avail_mb",
+              "swap_used_mb", "psi_some_avg10", "swap_out_pps"]
 SESSION_SUMMARY_FIELDS = [
     "timestamp", "label", "clean", "minutes", "windows", "fps_start", "fps_end", "fps_change_pct",
     "avg_fps", "p99_fps", "stutter_pct_2x", "temp_rise_c", "battery_drop_pct", "device",
-]
+] + [f"{k}_{edge}" for k in TREND_KEYS for edge in ("start", "end")]
+
+
+CPU_FREQ_CMD = ('for c in /sys/devices/system/cpu/cpu[0-9]*; do '
+                'echo "${c##*/} $(cat $c/cpufreq/scaling_cur_freq 2>/dev/null) '
+                '$(cat $c/cpufreq/cpuinfo_max_freq 2>/dev/null)"; done')
+
+
+def parse_cpu_freqs(text: str) -> Dict[str, float]:
+    """Frecuencia actual de cada nucleo como % de su maximo, separando los nucleos grandes (maximo mas alto) de los chicos."""
+    cores: List[Tuple[float, float]] = []
+    for line in text.splitlines():
+        m = re.match(r"^cpu\d+\s+(\d+)\s+(\d+)\s*$", line.strip())
+        if m and int(m.group(2)) > 0:
+            cores.append((float(m.group(1)), float(m.group(2))))
+    if not cores:
+        return {}
+    top_max = max(mx for _c, mx in cores)
+    bottom_max = min(mx for _c, mx in cores)
+    big = [(c, mx) for c, mx in cores if mx == top_max] if top_max != bottom_max else []
+    little = [(c, mx) for c, mx in cores if mx != top_max] if big else cores
+    res: Dict[str, float] = {"little_pct": 100.0 * sum(c / mx for c, mx in little) / len(little)}
+    if big:
+        res["big_pct"] = 100.0 * sum(c / mx for c, mx in big) / len(big)
+        res["big_mhz"] = sum(c for c, _mx in big) / len(big) / 1000.0
+    return res
+
+
+def read_cpu_freqs(adb, samples: int = 5, gap_s: float = 0.4,
+                   sleep: Callable[[float], None] = time.sleep) -> Dict[str, float]:
+    """Promedio de varias lecturas instantaneas (la frecuencia cambia con la carga, una sola foto engana)."""
+    reads: List[Dict[str, float]] = []
+    for i in range(samples):
+        rc, out = adb.shell(CPU_FREQ_CMD)
+        if rc == 0:
+            parsed = parse_cpu_freqs(out)
+            if parsed:
+                reads.append(parsed)
+        if i < samples - 1:
+            sleep(gap_s)
+    keys = {k for r in reads for k in r}
+    return {k: sum(r[k] for r in reads if k in r) / sum(1 for r in reads if k in r) for k in keys}
+
+
+def explain_drop(summary: Dict[str, object]) -> List[str]:
+    """Cruza la caida de FPS con lo que cambio en el sistema. Umbrales propios, declarados en cada linea."""
+    def edge(key: str, which: str) -> Optional[float]:
+        v = summary.get(f"{key}_{which}")
+        return None if v in (None, "") else float(v)  # type: ignore[arg-type]
+
+    out: List[str] = []
+    drop = summary.get("fps_change_pct")
+    if drop in (None, "") or float(drop) > -10:  # type: ignore[arg-type]
+        return out
+    clues = 0
+    for key, name in (("cpu_big_pct", "nucleos grandes"), ("cpu_little_pct", "nucleos chicos")):
+        a, b = edge(key, "start"), edge(key, "end")
+        if a and b is not None and b <= a * 0.85:
+            out.append(f"- Frecuencia de los {name}: {a:.0f}% -> {b:.0f}% de su maximo (bajo 15% o mas). "
+                       "Compatible con limitacion por calor o por politica del fabricante.")
+            clues += 1
+    a, b = edge("temp_cpu_c", "start"), edge("temp_cpu_c", "end")
+    if a is not None and b is not None and b - a >= 8:
+        out.append(f"- Temperatura de CPU: {a:.0f} -> {b:.0f} C (subio 8 C o mas).")
+        clues += 1
+    a, b = edge("swap_used_mb", "start"), edge("swap_used_mb", "end")
+    p0, p1 = edge("psi_some_avg10", "start"), edge("psi_some_avg10", "end")
+    if (a is not None and b is not None and b - a >= 300) or (p1 is not None and p1 >= 5 and (p0 is None or p1 > p0)):
+        out.append(f"- Memoria: swap {a if a is not None else '?'} -> {b if b is not None else '?'} MB, "
+                   f"presion {p0 if p0 is not None else '?'} -> {p1 if p1 is not None else '?'}% "
+                   "(swap +300 MB o presion >= 5% y creciente). Compatible con presion de memoria creciente.")
+        clues += 1
+    if clues == 0:
+        out.append("- Ni las frecuencias bajaron, ni subio la temperatura, ni crecio la presion de memoria: "
+                   "la caida no se explica con estas variables (apunta al propio juego; hipotesis).")
+    out.append("(Criterios propios, no estandar. Las frecuencias son promedios de lecturas instantaneas, no un registro continuo.)")
+    return out
 
 
 def _mean(values: List[float]) -> Optional[float]:
@@ -1061,7 +1148,12 @@ def summarize_session(rows: List[Dict[str, object]], window_s: int = 60, edge_mi
 
     t0, t1 = pick(valid[0]), pick(valid[-1])
     b0, b1 = valid[0].get("battery_level"), valid[-1].get("battery_level")
+    trends: Dict[str, Optional[float]] = {}
+    for key in TREND_KEYS:
+        trends[f"{key}_start"] = _mean([float(r[key]) for r in first if r.get(key) is not None])  # type: ignore[arg-type]
+        trends[f"{key}_end"] = _mean([float(r[key]) for r in last if r.get(key) is not None])  # type: ignore[arg-type]
     return {
+        **trends,
         "windows": len(valid),
         "fps_start": fps_start,
         "fps_end": fps_end,
@@ -1103,10 +1195,19 @@ def run_session(
     path = out / f"session_{_safe(label)}_{_stamp()}.csv"
     rows: List[Dict[str, object]] = []
     empty = 0
+    prev_mem: Dict[str, float] = read_mem_state(adb)
+    prev_t = time.time()
     try:
         for i in range(1, total_windows + 1):
             m = measure(adb, package, window_s, sample_every=window_s, sleep=sleep, log=log)
             temps = read_thermal_temps(adb)
+            freqs = read_cpu_freqs(adb, sleep=sleep)
+            mem = read_mem_state(adb)
+            now_t = time.time()
+            dt_s = max(now_t - prev_t, 1.0)
+            swap_out = ((mem["pswpout"] - prev_mem["pswpout"]) / dt_s) if "pswpout" in mem and "pswpout" in prev_mem else None
+            majfl = ((mem["pgmajfault"] - prev_mem["pgmajfault"]) / dt_s) if "pgmajfault" in mem and "pgmajfault" in prev_mem else None
+            prev_mem, prev_t = mem, now_t
             s = m.stats
             if s is None:
                 empty += 1
@@ -1132,12 +1233,23 @@ def run_session(
                 "temp_skin_c": temps.get("skin"),
                 "thermal_status": m.thermal_status_end,
                 "battery_level": read_battery(adb).get("level"),
+                "cpu_big_pct": None if "big_pct" not in freqs else round(freqs["big_pct"], 1),
+                "cpu_little_pct": None if "little_pct" not in freqs else round(freqs["little_pct"], 1),
+                "cpu_big_mhz": None if "big_mhz" not in freqs else round(freqs["big_mhz"]),
+                "mem_avail_mb": None if "MemAvailable" not in mem else round(mem["MemAvailable"]),
+                "swap_used_mb": None if "SwapTotal" not in mem or "SwapFree" not in mem else round(mem["SwapTotal"] - mem["SwapFree"]),
+                "psi_some_avg10": mem.get("some_avg10"),
+                "swap_out_pps": None if swap_out is None else round(swap_out),
+                "major_faults_ps": None if majfl is None else round(majfl),
             }
             rows.append(row)
             append_row_fields(path, SESSION_FIELDS, row)
             log(f"  [{i}/{total_windows}] min {row['minute']}: {fmt(s.avg_fps)} FPS | P99 {fmt(s.p99_fps)} | "
                 f"tirones {fmt(s.stutter_pct_2x)}% | bateria {fmt(m.temp_end)} C"
-                + (f" | CPU {fmt(temps.get('cpu'))} C" if "cpu" in temps else ""))
+                + (f" | CPU {fmt(temps.get('cpu'))} C" if "cpu" in temps else "")
+                + (f" | nucleos grandes {freqs['big_pct']:.0f}%" if "big_pct" in freqs else "")
+                + (f" | RAM libre {row['mem_avail_mb']} MB" if row["mem_avail_mb"] is not None else "")
+                + (f" | swap {row['swap_used_mb']} MB" if row["swap_used_mb"] is not None else ""))
     except KeyboardInterrupt:
         log("\n  Sesion interrumpida: se resume lo medido hasta ahora.")
     log(f"  Datos de la sesion en {path}")
@@ -1482,6 +1594,8 @@ def cmd_session(adb, args, out: Path) -> int:
             print(f"  Temperatura: {summary['temp_rise_c']:+.1f} C durante la sesion")  # type: ignore[str-format]
         if summary["battery_drop_pct"] is not None:
             print(f"  Bateria: -{summary['battery_drop_pct']}% durante la sesion")
+        for line in explain_drop(summary):
+            print("  " + line)
         append_row_fields(out / "sessions.csv", SESSION_SUMMARY_FIELDS, {
             "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
             "label": args.label, "clean": args.clean, "minutes": args.minutes,
@@ -1501,6 +1615,11 @@ def format_session_report(rows: List[Dict[str, str]]) -> str:
         lines.append(f"{r['label']:<18}{('si' if r.get('clean') == 'True' else 'no'):>6}{f('minutes', 0):>5}"
                      f"{f('fps_start'):>9}{f('fps_end'):>9}{f('fps_change_pct'):>8}%{f('avg_fps'):>7}"
                      f"{f('p99_fps'):>6}{f('stutter_pct_2x'):>10}{f('temp_rise_c'):>7}{f('battery_drop_pct'):>8}")
+    for r in rows:
+        why = explain_drop({k: _num(v) for k, v in r.items() if k not in ("label", "clean", "device", "timestamp")})
+        if why:
+            lines.append(f"\nPor que cayo '{r['label']}':")
+            lines.extend("  " + w for w in why)
     return "\n".join(lines)
 
 

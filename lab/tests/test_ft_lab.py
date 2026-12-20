@@ -620,5 +620,122 @@ class TopDiagnosticTests(unittest.TestCase):
         self.assertIn("top_hilos_01.txt", files)
 
 
+FREQS_REAL = """cpu0 1325000 1800000
+cpu1 950000 1800000
+cpu2 950000 1800000
+cpu3 1100000 1800000
+cpu4 1100000 1800000
+cpu5 1800000 1800000
+cpu6 1443000 2000000
+cpu7 1443000 2000000
+"""
+
+
+class SessionCausesTests(unittest.TestCase):
+    def test_parse_cpu_freqs_real_helio_g85(self):
+        f = ft.parse_cpu_freqs(FREQS_REAL)
+        self.assertAlmostEqual(f["big_pct"], 100 * 1443 / 2000)
+        self.assertAlmostEqual(f["big_mhz"], 1443.0)
+        little = [1325, 950, 950, 1100, 1100, 1800]
+        self.assertAlmostEqual(f["little_pct"], sum(100 * x / 1800 for x in little) / 6)
+
+    def test_parse_cpu_freqs_uniform_cluster_and_garbage(self):
+        f = ft.parse_cpu_freqs("cpu0 1000000 2000000\ncpu1 1000000 2000000\ncpu2   \nbasura\n")
+        self.assertNotIn("big_pct", f)
+        self.assertAlmostEqual(f["little_pct"], 50.0)
+        self.assertEqual(ft.parse_cpu_freqs(""), {})
+
+    def test_read_cpu_freqs_averages_samples(self):
+        outs = iter([FREQS_REAL, FREQS_REAL.replace("1443000", "2000000")])
+        adb = FakeAdb([("scaling_cur_freq", lambda: next(outs))])
+        f = ft.read_cpu_freqs(adb, samples=2, sleep=lambda _s: None)
+        self.assertAlmostEqual(f["big_pct"], (100 * 1443 / 2000 + 100) / 2)
+
+    def _summary(self, **kw):
+        base = {"fps_change_pct": -50.0}
+        base.update(kw)
+        return base
+
+    def test_explain_no_drop_gives_nothing(self):
+        self.assertEqual(ft.explain_drop({"fps_change_pct": -2.0}), [])
+        self.assertEqual(ft.explain_drop({"fps_change_pct": None}), [])
+
+    def test_explain_flags_frequency_drop(self):
+        lines = ft.explain_drop(self._summary(cpu_big_pct_start=95.0, cpu_big_pct_end=60.0,
+                                              temp_cpu_c_start=45.0, temp_cpu_c_end=60.0))
+        text = "\n".join(lines)
+        self.assertIn("nucleos grandes", text)
+        self.assertIn("calor", text)
+        self.assertIn("Temperatura de CPU", text)
+        self.assertNotIn("Memoria", text)
+
+    def test_explain_flags_memory(self):
+        text = "\n".join(ft.explain_drop(self._summary(
+            cpu_big_pct_start=90.0, cpu_big_pct_end=88.0, swap_used_mb_start=1200.0, swap_used_mb_end=1800.0,
+            psi_some_avg10_start=1.0, psi_some_avg10_end=9.0)))
+        self.assertIn("presion de memoria creciente", text)
+        self.assertNotIn("nucleos grandes", text)
+
+    def test_explain_nothing_changed_points_to_game(self):
+        text = "\n".join(ft.explain_drop(self._summary(
+            cpu_big_pct_start=90.0, cpu_big_pct_end=91.0, temp_cpu_c_start=50.0, temp_cpu_c_end=52.0,
+            swap_used_mb_start=1500.0, swap_used_mb_end=1550.0)))
+        self.assertIn("apunta al propio juego", text)
+
+    def test_summary_carries_trends(self):
+        rows = [{"avg_fps": f, "p99_fps": 10, "stutter_pct_2x": 5, "temp_cpu_c": 40 + i, "battery_level": 80,
+                 "cpu_big_pct": 100 - 5 * i, "swap_used_mb": 1000 + 100 * i}
+                for i, f in enumerate([50, 48, 40, 30, 22, 20])]
+        s = ft.summarize_session(rows, window_s=60, edge_minutes=2)
+        self.assertAlmostEqual(s["cpu_big_pct_start"], 97.5)
+        self.assertAlmostEqual(s["cpu_big_pct_end"], 77.5)
+        self.assertAlmostEqual(s["swap_used_mb_end"], 1450.0)
+        self.assertIsNone(s["psi_some_avg10_start"])
+
+    def test_run_session_records_cpu_and_memory(self):
+        dump = make_dump(make_layer_block(GAME_LAYER, 1000, 55.0, GOOGLE_HIST))
+        vm = iter([f"pswpin 0\npswpout {n * 600}\npgmajfault {n * 300}\n" for n in range(10)])
+        adb = FakeAdb([
+            ("timestats -dump", dump),
+            ("dumpsys battery", "level: 77\ntemperature: 331\n"),
+            ("thermalservice", "Thermal Status: 0\nTemperature{mValue=41.5, mType=0, mName=cpu, mStatus=0}"),
+            ("scaling_cur_freq", FREQS_REAL),
+            ("/proc/meminfo", "MemTotal: 3749312 kB\nMemAvailable: 700000 kB\nSwapTotal: 4194300 kB\nSwapFree: 2400000 kB\n"),
+            ("/proc/pressure/memory", "some avg10=6.00 avg60=3.00 avg300=1.00 total=1\nfull avg10=1.00 avg60=1.00 avg300=1.00 total=1\n"),
+            ("/proc/vmstat", lambda: next(vm)),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = ft.run_session(adb, PKG, minutes=2, window_s=60, out=Path(tmp), label="t",
+                                  device={}, sleep=lambda _s: None, log=lambda _m: None)
+            self.assertEqual(len(rows), 2)
+            r = rows[0]
+            self.assertAlmostEqual(r["cpu_big_pct"], 72.2, places=1)
+            self.assertEqual(r["mem_avail_mb"], 684)
+            self.assertEqual(r["swap_used_mb"], 1752)
+            self.assertAlmostEqual(r["psi_some_avg10"], 6.0)
+            self.assertIsNotNone(r["swap_out_pps"])
+            with next(Path(tmp).glob("session_t_*.csv")).open(newline="", encoding="utf-8") as fh:
+                data = list(csv.DictReader(fh))
+            self.assertEqual(data[0]["cpu_big_mhz"], "1443")
+
+    def test_append_row_fields_rotates_old_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.csv"
+            ft.append_row_fields(path, ["a", "b"], {"a": 1, "b": 2})
+            ft.append_row_fields(path, ["a", "b", "c"], {"a": 1, "b": 2, "c": 3})
+            with path.open(newline="", encoding="utf-8") as fh:
+                self.assertEqual(list(csv.DictReader(fh))[0]["c"], "3")
+            self.assertEqual(len(list(Path(tmp).glob("sessions.viejo-*.csv"))), 1)
+
+    def test_session_report_explains_drop(self):
+        row = {"label": "normal", "clean": "False", "minutes": "15", "fps_start": "43", "fps_end": "18",
+               "fps_change_pct": "-58", "avg_fps": "25", "p99_fps": "7", "stutter_pct_2x": "5",
+               "temp_rise_c": "3", "battery_drop_pct": "2", "device": "samsung SM-A055M",
+               "cpu_big_pct_start": "95", "cpu_big_pct_end": "55"}
+        text = ft.format_session_report([row])
+        self.assertIn("Por que cayo 'normal'", text)
+        self.assertIn("nucleos grandes", text)
+
+
 if __name__ == "__main__":
     unittest.main()

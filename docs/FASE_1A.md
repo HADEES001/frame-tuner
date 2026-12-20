@@ -38,23 +38,29 @@ python3 lab/ft_lab.py report
 `clean` cierra (`force-stop`) las apps instaladas, **menos** el juego, Termux, el teclado, el reloj/alarmas, el calendario, el teléfono y los contactos/mensajes. No borra datos. Aviso: una app cerrada no recibe notificaciones hasta que la abras de nuevo (WhatsApp, por ejemplo); `--keep com.whatsapp` la conserva.
 Para ver qué se cerraría sin hacerlo: `python3 lab/ft_lab.py clean PAQUETE --dry-run`.
 
-## Paso 3. Sesión larga: ¿cae el rendimiento con el calor? (2 × 25 minutos)
+## Paso 3. Sesión larga: ¿por qué cae el rendimiento? (15-20 minutos)
 
-Mide una ventana por minuto durante 20 minutos: FPS, P99, tirones, temperaturas (batería y, si el equipo las informa, CPU/GPU/piel) y batería.
+En el A05, el A contra A del 20/12 mostró una caída sostenida sin reiniciar el juego: 43 → 26 → 24 → 20 → 19 → 18 FPS en ~8 minutos. La sesión mide una ventana por minuto y registra, junto con los FPS, lo que permite separar las causas:
+
+- **Frecuencia de la CPU** (núcleos grandes y chicos, como % de su máximo; promedio de 5 lecturas por ventana).
+- **Temperatura** de CPU y de piel (`thermalservice`); el estado térmico; la batería.
+- **Memoria:** RAM libre, swap usado, presión (PSI) y páginas por segundo hacia el swap.
+
+Corré el comando **primero** y después entrá al juego y quedate en la escena, sin volver a Termux hasta el final (al volver, el juego recarga):
 
 ```
-python3 lab/ft_lab.py --yes session PAQUETE --minutes 20 --label normal --wait-game 180 --settle 40
-```
-
-Dejá enfriar el celu 10-15 minutos y repetí con limpieza previa:
-
-```
-python3 lab/ft_lab.py --yes session PAQUETE --minutes 20 --label limpio --clean --wait-game 180 --settle 40
+python3 lab/ft_lab.py --yes session PAQUETE --minutes 15 --label normal --wait-game 180 --settle 40
 python3 lab/ft_lab.py session-report
 ```
 
-El `session-report` compara cuánto cambia el FPS entre el inicio y el final de cada sesión (`cambio`), el promedio, el P99, los tirones, cuánto subió la temperatura y cuánta batería se gastó.
-Con `Ctrl+C` se corta antes y se resume lo medido hasta ahí.
+Si la caída es de 10 % o más, el resumen cruza esa caída con los cambios del sistema y dice cuáles la acompañan (criterios propios y declarados en cada línea):
+
+- frecuencias que bajan 15 % o más → compatible con limitación por calor o política del fabricante;
+- temperatura de CPU que sube 8 °C o más;
+- swap que crece 300 MB o más, o presión de memoria de 5 % o más y creciente → presión de memoria;
+- si no cambia nada de eso → la caída apunta al propio juego (hipótesis).
+
+Con `Ctrl+C` se corta antes y se resume lo medido hasta ahí. Para comparar con limpieza previa: dejá enfriar 10-15 minutos y repetí con `--clean --label limpio`.
 
 ## Qué mandar de vuelta
 
