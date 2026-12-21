@@ -62,6 +62,22 @@ Si la caída es de 10 % o más, el resumen cruza esa caída con los cambios del 
 
 Con `Ctrl+C` se corta antes y se resume lo medido hasta ahí. Para comparar con limpieza previa: dejá enfriar 10-15 minutos y repetí con `--clean --label limpio`.
 
+## Paso 4. A/B en vivo: ¿una palanca cambia algo de verdad? (≈ 17 minutos)
+
+Las sesiones del 20/12 mostraron que el nivel de FPS del juego cambia entre sesiones por razones que no controlamos (45, 43 → 18 y ~30 en tres corridas). Por eso las palancas se comparan **dentro de la misma sesión**, alternando ON y OFF cada minuto sin reiniciar el juego, y analizando la diferencia por pares.
+
+```
+python3 lab/ft_lab.py --yes ab-live PAQUETE --lever fixed-perf --pairs 8 --window 60 --wait-game 180 --settle 40
+```
+
+Corré el comando primero, entrá al juego, esperá que cargue y dejá el personaje quieto. No vuelvas a Termux hasta el final (al volver, el juego recarga).
+
+- **Palanca `fixed-perf`:** `cmd power set-fixed-performance-mode-enabled true|false`. Fija la CPU/GPU en un punto sostenible, no en el máximo. Android lo documenta como herramienta de desarrollo. Se restaura a OFF siempre: al terminar, si cortás con Ctrl+C o ante un error. Si algo falla, apagala a mano con `adb shell cmd power set-fixed-performance-mode-enabled false`.
+- **Diseño:** 8 pares; el orden se invierte en cada par (OFF-ON, ON-OFF, ...) para repartir la deriva lenta del juego por igual.
+- **Veredicto:** diferencia relativa por par, intervalo de confianza del 95 % por bootstrap y un margen mínimo de mejora (5 %, cambiable con `--margin`). Dice MEJORA, mejora pequeña, EMPEORA, sin efecto distinguible, no concluyente o repetir. El margen y el bootstrap son criterios propios, declarados.
+- **Sirve solo para palancas que no exigen reiniciar el juego.** El tope de FPS y el escalado de Game Mode exigen reinicio y no entran acá.
+- Los datos quedan en `lab_out/ablive_*.csv` (una fila por ventana, con frecuencias, temperaturas y memoria) y el resumen en `lab_out/ablive.csv`.
+
 ## Qué mandar de vuelta
 
 El texto de `diagnose` (paso 1), el `report` (paso 2) y el `session-report` (paso 3). Con eso se decide qué palancas entran en la app de la Fase 1B.

@@ -737,5 +737,139 @@ class SessionCausesTests(unittest.TestCase):
         self.assertIn("nucleos grandes", text)
 
 
+class AbLiveTests(unittest.TestCase):
+    def test_bootstrap_is_deterministic_and_brackets_mean(self):
+        vals = [4.0, 6.0, 5.0, 7.0, 3.0, 5.5]
+        a = ft.bootstrap_ci(vals)
+        self.assertEqual(a, ft.bootstrap_ci(vals))
+        mean, lo, hi = a
+        self.assertAlmostEqual(mean, sum(vals) / len(vals))
+        self.assertLess(lo, mean)
+        self.assertGreater(hi, mean)
+
+    def test_verdict_clear_improvement(self):
+        pairs = [(55.0, 50.0), (56.0, 50.5), (54.5, 49.5), (55.5, 50.0), (56.5, 51.0), (55.0, 50.0)]
+        v = ft.paired_verdict(pairs, margin_pct=5.0)
+        self.assertTrue(v["verdict"].startswith("MEJORA"))
+        self.assertEqual(v["wins"], 6)
+        self.assertGreaterEqual(v["ci_low_pct"], 5.0)
+
+    def test_verdict_small_improvement_below_margin(self):
+        pairs = [(51.5, 50.0), (51.0, 50.0), (51.8, 50.0), (51.2, 50.0), (51.4, 50.0), (51.6, 50.0)]
+        v = ft.paired_verdict(pairs, margin_pct=5.0)
+        self.assertTrue(v["verdict"].startswith("mejora pequena"))
+
+    def test_verdict_no_effect(self):
+        pairs = [(50.0, 50.0), (50.5, 50.0), (49.5, 50.0), (50.0, 50.5), (50.2, 50.0), (49.8, 50.0)]
+        v = ft.paired_verdict(pairs, margin_pct=5.0)
+        self.assertTrue(v["verdict"].startswith("sin efecto"))
+
+    def test_verdict_worse(self):
+        pairs = [(45.0, 50.0), (44.0, 50.0), (46.0, 51.0), (45.5, 50.0), (44.5, 50.0), (45.0, 50.5)]
+        self.assertTrue(ft.paired_verdict(pairs)["verdict"].startswith("EMPEORA"))
+
+    def test_verdict_inconclusive_when_wide(self):
+        pairs = [(60.0, 40.0), (35.0, 50.0), (55.0, 45.0), (30.0, 50.0), (58.0, 42.0), (33.0, 51.0)]
+        self.assertTrue(ft.paired_verdict(pairs)["verdict"].startswith("no concluyente"))
+
+    def test_verdict_needs_min_pairs(self):
+        v = ft.paired_verdict([(50.0, 50.0)] * 3)
+        self.assertTrue(v["verdict"].startswith("repetir"))
+        self.assertIsNone(v["mean_rel_pct"])
+
+    def _fake(self, fps_on=55.0, fps_off=50.0, lever_reply=None):
+        state = {"on": False}
+
+        def lever_on():
+            state["on"] = True
+            return lever_reply if lever_reply is not None else (0, "")
+
+        def lever_off():
+            state["on"] = False
+            return (0, "")
+
+        def dump():
+            return make_dump(make_layer_block(GAME_LAYER, 1000, fps_on if state["on"] else fps_off, GOOGLE_HIST))
+
+        adb = FakeAdb([
+            ("enabled true", lever_on), ("enabled false", lever_off),
+            ("timestats -dump", dump),
+            ("dumpsys battery", "level: 77\ntemperature: 331\n"),
+            ("thermalservice", "Thermal Status: 0\nTemperature{mValue=41.5, mType=0, mName=cpu, mStatus=0}"),
+            ("scaling_cur_freq", FREQS_REAL),
+            ("/proc/meminfo", "MemTotal: 3749312 kB\nMemAvailable: 700000 kB\nSwapTotal: 4194300 kB\nSwapFree: 2400000 kB\n"),
+        ])
+        return adb
+
+    def _levers(self, adb):
+        return [("ON" if "true" in c else "OFF") for c in adb.commands if "set-fixed-performance-mode-enabled" in c]
+
+    def test_run_alternates_order_each_pair_and_restores_off(self):
+        adb = self._fake(55.0, 50.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            v = ft.run_ab_live(adb, PKG, "fixed-perf", pairs=6, window_s=60, out=Path(tmp), label="t",
+                               sleep=lambda _s: None, log=lambda _m: None)
+            files = list(Path(tmp).glob("ablive_t_*.csv"))
+            with files[0].open(newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        seq = self._levers(adb)
+        self.assertEqual(seq[0], "OFF")            # arranca en OFF
+        self.assertEqual(seq[-1], "OFF")           # y termina en OFF
+        self.assertEqual(seq[1:5], ["OFF", "ON", "ON", "OFF"])  # par 1: OFF-ON, par 2: ON-OFF
+        self.assertEqual(len(rows), 12)
+        self.assertEqual([r["state"] for r in rows[:4]], ["OFF", "ON", "ON", "OFF"])
+        self.assertTrue(v["verdict"].startswith("MEJORA"))
+        self.assertEqual(v["pairs"], 6)
+
+    def test_lever_failure_aborts_and_still_restores(self):
+        adb = self._fake(lever_reply=(0, "Exception: Unknown command"))
+        with tempfile.TemporaryDirectory() as tmp:
+            v = ft.run_ab_live(adb, PKG, "fixed-perf", pairs=4, window_s=60, out=Path(tmp), label="t",
+                               sleep=lambda _s: None, log=lambda _m: None)
+        self.assertIsNone(v["mean_rel_pct"])
+        self.assertIn("fallo", v["aborted"])
+        self.assertEqual(self._levers(adb)[-1], "OFF")
+
+    def test_no_game_data_aborts_after_three_windows_and_restores(self):
+        adb = FakeAdb([("timestats -dump", make_dump())])
+        with tempfile.TemporaryDirectory() as tmp:
+            v = ft.run_ab_live(adb, PKG, "fixed-perf", pairs=6, window_s=60, out=Path(tmp), label="t",
+                               sleep=lambda _s: None, log=lambda _m: None)
+        self.assertIn("3 ventanas", v["aborted"])
+        self.assertEqual(self._levers(adb)[-1], "OFF")
+
+    def test_keyboard_interrupt_restores_off(self):
+        adb = self._fake()
+        calls = {"n": 0}
+
+        def boom(_s):
+            calls["n"] += 1
+            if calls["n"] > 6:
+                raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            v = ft.run_ab_live(adb, PKG, "fixed-perf", pairs=6, window_s=60, out=Path(tmp), label="t",
+                               sleep=boom, log=lambda _m: None)
+        self.assertIn("interrumpido", v["aborted"])
+        self.assertEqual(self._levers(adb)[-1], "OFF")
+
+    def test_unknown_lever_is_rejected(self):
+        with self.assertRaises(ValueError):
+            ft.run_ab_live(FakeAdb(), PKG, "inventada", 2, 60, Path("/tmp/x"), "t")
+
+    def test_cmd_ab_live_writes_summary(self):
+        import argparse
+        adb = self._fake(55.0, 50.0)
+        args = argparse.Namespace(package=PKG, lever="fixed-perf", pairs=4, window=60, margin=5.0, label="x",
+                                  wait_game=0, settle=0, yes=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = ft.cmd_ab_live(adb, args, Path(tmp), sleep=lambda _s: None)
+            self.assertEqual(rc, 0)
+            with (Path(tmp) / "ablive.csv").open(newline="", encoding="utf-8") as fh:
+                row = list(csv.DictReader(fh))[0]
+        self.assertEqual(row["lever"], "fixed-perf")
+        self.assertTrue(row["verdict"].startswith("MEJORA"))
+
+
 if __name__ == "__main__":
     unittest.main()

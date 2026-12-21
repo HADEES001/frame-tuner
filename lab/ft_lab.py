@@ -21,6 +21,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import random
 import re
 import shlex
 import statistics
@@ -1257,6 +1258,165 @@ def run_session(
 
 
 # --------------------------------------------------------------------------
+# ab-live: alternar una palanca ON/OFF dentro de la MISMA sesion (sin reiniciar el juego)
+# --------------------------------------------------------------------------
+
+# Palancas que NO exigen reiniciar el juego. Cada una: (comando ON, comando OFF). El OFF es siempre el estado de reposo.
+LEVERS: Dict[str, Tuple[str, str]] = {
+    "fixed-perf": ("cmd power set-fixed-performance-mode-enabled true",
+                   "cmd power set-fixed-performance-mode-enabled false"),
+}
+
+ABLIVE_FIELDS = [
+    "timestamp", "pair", "state", "window", "avg_fps", "p99_fps", "stutter_pct_2x", "total_frames",
+    "temp_cpu_c", "temp_skin_c", "cpu_big_pct", "cpu_little_pct", "mem_avail_mb", "swap_used_mb", "psi_some_avg10",
+]
+ABLIVE_SUMMARY_FIELDS = [
+    "timestamp", "label", "lever", "pairs", "mean_rel_pct", "ci_low_pct", "ci_high_pct", "wins", "margin_pct",
+    "verdict", "device",
+]
+
+
+def bootstrap_ci(values: List[float], reps: int = 10000, alpha: float = 0.05, seed: int = 12345) -> Tuple[float, float, float]:
+    """Media y su intervalo de confianza por bootstrap percentil (semilla fija: mismo resultado cada vez)."""
+    rng = random.Random(seed)
+    n = len(values)
+    means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(reps))
+    lo = means[int((alpha / 2) * reps)]
+    hi = means[min(int((1 - alpha / 2) * reps), reps - 1)]
+    return sum(values) / n, lo, hi
+
+
+def paired_verdict(pairs: List[Tuple[float, float]], margin_pct: float = 5.0, min_pairs: int = 4) -> Dict[str, object]:
+    """pairs = [(fps_on, fps_off)]. Diferencia relativa por par ((on-off)/off), IC 95 % y veredicto con margen minimo."""
+    valid = [(on, off) for on, off in pairs if off and off > 0]
+    if len(valid) < min_pairs:
+        return {"pairs": len(valid), "verdict": f"repetir: hacen falta al menos {min_pairs} pares validos (hay {len(valid)})",
+                "mean_rel_pct": None, "ci_low_pct": None, "ci_high_pct": None, "wins": None, "margin_pct": margin_pct}
+    rel = [100.0 * (on - off) / off for on, off in valid]
+    mean, lo, hi = bootstrap_ci(rel)
+    wins = sum(1 for on, off in valid if on > off)
+    if lo >= margin_pct:
+        verdict = f"MEJORA: el intervalo ({lo:+.1f}% a {hi:+.1f}%) queda por encima del margen de {margin_pct:g}%"
+    elif lo > 0:
+        verdict = f"mejora pequena: el intervalo ({lo:+.1f}% a {hi:+.1f}%) excluye 0 pero no alcanza el margen de {margin_pct:g}%"
+    elif hi < 0:
+        verdict = f"EMPEORA: el intervalo ({lo:+.1f}% a {hi:+.1f}%) queda por debajo de 0"
+    elif lo >= -margin_pct and hi <= margin_pct:
+        verdict = f"sin efecto distinguible: el intervalo ({lo:+.1f}% a {hi:+.1f}%) cae dentro de +-{margin_pct:g}%"
+    else:
+        verdict = f"no concluyente: el intervalo ({lo:+.1f}% a {hi:+.1f}%) es demasiado ancho; hacen falta mas pares"
+    return {"pairs": len(valid), "mean_rel_pct": mean, "ci_low_pct": lo, "ci_high_pct": hi, "wins": wins,
+            "margin_pct": margin_pct, "verdict": verdict}
+
+
+def window_system_state(adb, sleep: Callable[[float], None] = time.sleep) -> Dict[str, object]:
+    """Foto del sistema para una ventana: temperaturas, frecuencias y memoria."""
+    temps = read_thermal_temps(adb)
+    freqs = read_cpu_freqs(adb, sleep=sleep)
+    mem = read_mem_state(adb)
+    return {
+        "temp_cpu_c": temps.get("cpu"),
+        "temp_skin_c": temps.get("skin"),
+        "cpu_big_pct": None if "big_pct" not in freqs else round(freqs["big_pct"], 1),
+        "cpu_little_pct": None if "little_pct" not in freqs else round(freqs["little_pct"], 1),
+        "mem_avail_mb": None if "MemAvailable" not in mem else round(mem["MemAvailable"]),
+        "swap_used_mb": None if "SwapTotal" not in mem or "SwapFree" not in mem else round(mem["SwapTotal"] - mem["SwapFree"]),
+        "psi_some_avg10": mem.get("some_avg10"),
+    }
+
+
+def _lever_cmd_ok(rc: int, out: str) -> bool:
+    return rc == 0 and not re.search(r"exception|unknown command|error|not found", out, re.I)
+
+
+def run_ab_live(
+    adb,
+    package: str,
+    lever: str,
+    pairs: int,
+    window_s: int,
+    out: Path,
+    label: str,
+    margin_pct: float = 5.0,
+    toggle_wait_s: float = 5.0,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = print,
+) -> Dict[str, object]:
+    """Alterna la palanca ON/OFF ventana por ventana. El orden se invierte en cada par (OFF-ON, ON-OFF, ...) para que la deriva lenta
+    del juego se reparta por igual. Siempre deja la palanca en OFF al terminar."""
+    validate_package(package)
+    if lever not in LEVERS:
+        raise ValueError(f"Palanca desconocida: {lever!r}. Disponibles: {', '.join(sorted(LEVERS))}")
+    cmd_on, cmd_off = LEVERS[lever]
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"ablive_{_safe(label)}_{_stamp()}.csv"
+    results: List[Tuple[float, float]] = []
+    empty = 0
+    wcount = 0
+    aborted = ""
+
+    def switch(state: str) -> bool:
+        rc, text = adb.shell(cmd_on if state == "ON" else cmd_off)
+        if not _lever_cmd_ok(rc, text):
+            log(f"  La palanca no respondio bien al comando {state}: {text.strip()[:120] or '(sin salida)'}")
+            return False
+        sleep(toggle_wait_s)
+        return True
+
+    try:
+        if not switch("OFF"):
+            aborted = "no se pudo poner la palanca en OFF al empezar"
+            raise RuntimeError(aborted)
+        for i in range(1, pairs + 1):
+            order = ["OFF", "ON"] if i % 2 == 1 else ["ON", "OFF"]
+            got: Dict[str, float] = {}
+            for state in order:
+                if not switch(state):
+                    aborted = f"fallo al cambiar a {state}"
+                    raise RuntimeError(aborted)
+                m = measure(adb, package, window_s, sample_every=window_s, sleep=sleep, log=lambda _m: None)
+                st = window_system_state(adb, sleep=sleep)
+                s = m.stats
+                if s is None or s.avg_fps is None:
+                    empty += 1
+                    log(f"  [par {i}] {state}: sin datos del juego (esta en primer plano?)")
+                    if empty >= 3:
+                        aborted = "3 ventanas seguidas sin datos"
+                        raise RuntimeError(aborted)
+                    continue
+                empty = 0
+                wcount += 1
+                got[state] = s.avg_fps
+                row = {"timestamp": dt.datetime.now().isoformat(timespec="seconds"), "pair": i, "state": state,
+                       "window": wcount, "avg_fps": round(s.avg_fps, 2),
+                       "p99_fps": None if s.p99_fps is None else round(s.p99_fps, 2),
+                       "stutter_pct_2x": None if s.stutter_pct_2x is None else round(s.stutter_pct_2x, 2),
+                       "total_frames": s.total_frames, **st}
+                append_row_fields(path, ABLIVE_FIELDS, row)
+                log(f"  [par {i}/{pairs}] {state:<3}: {fmt(s.avg_fps)} FPS | P99 {fmt(s.p99_fps)} | tirones {fmt(s.stutter_pct_2x)}%"
+                    + (f" | CPU {fmt(st['temp_cpu_c'])} C" if st.get("temp_cpu_c") is not None else "")
+                    + (f" | nucleos grandes {st['cpu_big_pct']:.0f}%" if st.get("cpu_big_pct") is not None else ""))
+            if "ON" in got and "OFF" in got:
+                results.append((got["ON"], got["OFF"]))
+    except KeyboardInterrupt:
+        aborted = "interrumpido por el usuario"
+        log("\n  Interrumpido: se resume lo medido hasta ahora.")
+    except RuntimeError:
+        pass
+    finally:
+        rc, text = adb.shell(cmd_off)
+        if _lever_cmd_ok(rc, text):
+            log("  Palanca restaurada a OFF.")
+        else:
+            log(f"  ATENCION: no pude confirmar que la palanca quedo en OFF. Apagala a mano con: adb shell {cmd_off}")
+    verdict = paired_verdict(results, margin_pct)
+    verdict["aborted"] = aborted
+    log(f"  Datos en {path}")
+    return verdict
+
+
+# --------------------------------------------------------------------------
 # Comandos
 # --------------------------------------------------------------------------
 
@@ -1605,6 +1765,33 @@ def cmd_session(adb, args, out: Path) -> int:
     return 0 if summary else 1
 
 
+def cmd_ab_live(adb, args, out: Path, sleep: Callable[[float], None] = time.sleep) -> int:
+    validate_package(args.package)
+    device = device_summary(adb)
+    cmd_on, cmd_off = LEVERS[args.lever]
+    print(f"A/B en vivo de '{args.lever}': {args.pairs} pares de {args.window}s (ON y OFF alternados, sin reiniciar el juego).")
+    print(f"  ON : adb shell {cmd_on}\n  OFF: adb shell {cmd_off}\n  Al terminar (o si cortas) se deja en OFF.")
+    if args.wait_game:
+        if not _await_game(adb, args):
+            return 1
+    else:
+        confirm("Con el juego en pantalla y el personaje quieto, apreta Enter para empezar.", args.yes)
+    v = run_ab_live(adb, args.package, args.lever, args.pairs, args.window, out, args.label, margin_pct=args.margin, sleep=sleep)
+    print(f"\nResultado ({v['pairs']} pares validos): {v['verdict']}")
+    if v["mean_rel_pct"] is not None:
+        print(f"  Diferencia media por par: {v['mean_rel_pct']:+.1f}% (IC 95 %: {v['ci_low_pct']:+.1f}% a {v['ci_high_pct']:+.1f}%) | "
+              f"ON gano en {v['wins']} de {v['pairs']} pares")
+    if v.get("aborted"):
+        print(f"  Aviso: la prueba se corto antes de tiempo ({v['aborted']}).")
+    print("  (Margen minimo de mejora y bootstrap con semilla fija: criterios propios, declarados.)")
+    append_row_fields(out / "ablive.csv", ABLIVE_SUMMARY_FIELDS, {
+        "timestamp": dt.datetime.now().isoformat(timespec="seconds"), "label": args.label, "lever": args.lever,
+        "device": f"{device.get('manufacturer', '')} {device.get('model', '')}".strip(),
+        **{k: (round(x, 2) if isinstance(x, float) else x) for k, x in v.items() if k in ABLIVE_SUMMARY_FIELDS},
+    })
+    return 0 if v["mean_rel_pct"] is not None else 1
+
+
 def format_session_report(rows: List[Dict[str, str]]) -> str:
     lines = [f"{'sesion':<18}{'clean':>6}{'min':>5}{'FPS ini':>9}{'FPS fin':>9}{'cambio':>9}{'prom':>7}"
              f"{'P99':>6}{'tirones%':>10}{'dTemp':>7}{'bateria':>8}"]
@@ -1733,6 +1920,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--keep", action="append", help="app a conservar en la limpieza (repetible)")
     _add_wait_options(s)
     s.set_defaults(func=cmd_session)
+
+    s = sub.add_parser("ab-live", help="alternar una palanca ON/OFF en la misma sesion y comparar por pares")
+    s.add_argument("package")
+    s.add_argument("--lever", choices=sorted(LEVERS), default="fixed-perf")
+    s.add_argument("--pairs", type=int, default=8, help="pares ON/OFF (cada ventana dura --window segundos)")
+    s.add_argument("--window", type=int, default=60)
+    s.add_argument("--margin", type=float, default=5.0, help="mejora minima (%%) para declarar MEJORA")
+    s.add_argument("--label", default="ablive")
+    _add_wait_options(s)
+    s.set_defaults(func=cmd_ab_live)
 
     s = sub.add_parser("session-report", help="comparar las sesiones guardadas")
     s.add_argument("--csv")
