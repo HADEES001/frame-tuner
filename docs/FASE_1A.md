@@ -12,6 +12,21 @@ Si ninguna palanca llega a eso en el equipo de prueba, no se construye la app so
 Todos los comandos se corren en Termux, en `~/frame-tuner` (primero `git pull`). Con el celu sin cargador, brillo fijo y la misma escena del juego en cada prueba.
 Reemplazá `PAQUETE` por el del juego (en el A05 de prueba: `com.catsbit.oxidesurvivalisland`).
 
+## Paso 0 (siempre primero): conexion y `probe`
+
+Antes de cualquier prueba, el lab ahora chequea solo que el celu este conectado. Si no lo esta,
+corta con un mensaje claro en vez de decir "el juego no aparecio". Para ver que puede hacer
+FrameTuner en *este* celu (sirve igual en cualquier Android):
+
+```
+cd ~/frame-tuner && git pull
+python3 lab/ft_lab.py probe
+```
+
+Es solo lectura. Guarda `lab_out/probe/<fecha>/probe.json` con modelo, chip, version de Android,
+capa del fabricante, tasas de refresco y, por cada capacidad, un estado: OK, SIN PERMISO, NO EXISTE,
+VACIO, FORMATO DISTINTO o ERROR. No guarda numero de serie. Si lo queres compartir, subilo con `sync`.
+
 ## Paso 1. Diagnóstico: ¿quién usa la CPU mientras jugás? (3 minutos)
 
 ```

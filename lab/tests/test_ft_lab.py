@@ -1,4 +1,5 @@
 import csv
+import json
 import subprocess
 import sys
 import tempfile
@@ -869,6 +870,109 @@ class AbLiveTests(unittest.TestCase):
                 row = list(csv.DictReader(fh))[0]
         self.assertEqual(row["lever"], "fixed-perf")
         self.assertTrue(row["verdict"].startswith("MEJORA"))
+
+
+class ProbeTests(unittest.TestCase):
+    GETPROP = ("[ro.product.manufacturer]: [samsung]\n[ro.product.model]: [SM-A055M]\n"
+               "[ro.build.version.release]: [15]\n[ro.build.version.sdk]: [35]\n"
+               "[ro.board.platform]: [mt6768]\n[ro.build.version.oneui]: [70000]\n"
+               "[ro.serialno]: [R8SECRET123]\n")
+    THERMAL = "Temperature{mValue=58.6, mType=0, mName=cpu0, mStatus=0}\nTemperature{mValue=44.0, mType=3, mName=skin, mStatus=0}"
+
+    def _adb(self):
+        return FakeAdb([
+            ("getprop", self.GETPROP),
+            ("dumpsys display", "mode {fps=60.000004}"),
+            ("dumpsys game", "GameManagerService ..."),
+            ("cmd game help", "Game manager commands: ..."),
+            ("dumpsys thermalservice", self.THERMAL),
+            ("thermal_zone0", (1, "cat: /sys/class/thermal/thermal_zone0/temp: Permission denied")),
+            ("scaling_cur_freq", FREQS_REAL),
+            ("/proc/pressure/memory", "some avg10=9.2 avg60=5.8 avg300=1.0 total=1\nfull avg10=1.0 avg60=0.5 avg300=0.1 total=1"),
+            ("top -b", "  PID USER  PR  %CPU\n 1 root 20 5.0"),
+            ("--timestats", "statsStart = 0"),
+            ("cmd power help", "  set-fixed-performance-mode-enabled [true|false]"),
+            ("dumpsys battery", "  level: 80"),
+            ("device_config", "game_overlay/pkg=mode=2"),
+        ])
+
+    def test_classify_states(self):
+        self.assertEqual(ft.classify_probe(1, "cat: x: Permission denied"), "permission_denied")
+        self.assertEqual(ft.classify_probe(255, "cmd: Can't find service: nada"), "unsupported")
+        self.assertEqual(ft.classify_probe(0, "   "), "empty")
+        self.assertEqual(ft.classify_probe(0, "texto raro", parser=lambda t: False), "wrong_format")
+        self.assertEqual(ft.classify_probe(0, "bien", parser=lambda t: True), "ok")
+        self.assertEqual(ft.classify_probe(124, "timeout"), "error")
+        self.assertEqual(ft.classify_probe(1, "algo"), "error")
+
+    def test_probe_matrix_on_samsung_like_device(self):
+        r = ft.run_probe(self._adb())
+        caps = r["capabilities"]
+        self.assertEqual(caps["thermal_sysfs"]["state"], "permission_denied")
+        self.assertEqual(caps["thermal_service"]["state"], "ok")
+        self.assertEqual(caps["cpu_freq"]["state"], "ok")
+        self.assertEqual(caps["psi_memory"]["state"], "ok")
+        self.assertEqual(caps["power_cmd"]["state"], "ok")
+        self.assertEqual(r["device"]["refresh_rates_hz"], [60])
+        self.assertEqual(r["device"]["oem_layer"], ["Samsung One UI"])
+        self.assertEqual(r["device"]["cpu_clusters"], 2)
+        self.assertEqual(r["levers"]["game_mode_interventions"], "expected")
+        self.assertEqual(r["levers"]["fixed_performance_mode"], "available")
+
+    def test_probe_does_not_store_serial_number(self):
+        r = ft.run_probe(self._adb())
+        self.assertNotIn("R8SECRET123", json.dumps(r))
+
+    def test_probe_on_old_android_is_partial_or_none(self):
+        adb = FakeAdb([("getprop", "[ro.product.model]: [X]\n[ro.build.version.sdk]: [30]\n"),
+                       ("cmd game help", (255, "Can't find service: game"))])
+        r = ft.run_probe(adb)
+        self.assertEqual(r["levers"]["game_mode_interventions"], "not_expected")
+        self.assertEqual(r["capabilities"]["game_cmd"]["state"], "unsupported")
+
+    def test_cmd_probe_writes_json_and_formats(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = ft.cmd_probe(self._adb(), argparse.Namespace(), Path(tmp))
+            files = list(Path(tmp).glob("probe/*/probe.json"))
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(files), 1)
+            self.assertEqual(json.loads(files[0].read_text(encoding="utf-8"))["device"]["model"], "SM-A055M")
+
+
+class AdbOnlineTests(unittest.TestCase):
+    def test_online_and_offline(self):
+        self.assertTrue(ft.adb_online(FakeAdb([("echo ft_ok", "ft_ok\n")])))
+        self.assertFalse(ft.adb_online(FakeAdb([("echo ft_ok", (1, "adb: no devices/emulators found"))])))
+
+    def test_foreground_timeout_reports_disconnected_adb(self):
+        msgs = []
+        adb = FakeAdb([("echo ft_ok", (1, "adb: no devices/emulators found"))])
+        ok = ft.wait_for_foreground(adb, PKG, timeout=2, poll=1, sleep=lambda _s: None, log=msgs.append)
+        self.assertFalse(ok)
+        self.assertIn("adb se desconecto", "\n".join(msgs))
+
+    def test_foreground_timeout_when_adb_alive_blames_game(self):
+        msgs = []
+        adb = FakeAdb([("echo ft_ok", "ft_ok\n")])
+        ft.wait_for_foreground(adb, PKG, timeout=2, poll=1, sleep=lambda _s: None, log=msgs.append)
+        self.assertIn("no aparecio en primer plano", "\n".join(msgs))
+
+    def test_main_stops_early_without_device(self):
+        import io, contextlib
+        buf = io.StringIO()
+        orig = ft.Adb
+        class Dead:
+            def __init__(self, *a, **k): pass
+            def shell(self, c, timeout=120): return 1, "adb: no devices/emulators found"
+        ft.Adb = Dead
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = ft.main(["info"])
+        finally:
+            ft.Adb = orig
+        self.assertEqual(rc, 3)
+        self.assertIn("adb devices", buf.getvalue())
 
 
 if __name__ == "__main__":

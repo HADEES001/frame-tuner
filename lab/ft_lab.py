@@ -332,7 +332,10 @@ def wait_for_foreground(
         if is_foreground(adb, package):
             return True
         if waited >= timeout:
-            log(f"  El juego no aparecio en primer plano tras {timeout}s.")
+            if not adb_online(adb):
+                log("  adb se desconecto: no es que el juego no aparezca.\n" + NO_DEVICE_HELP)
+            else:
+                log(f"  El juego no aparecio en primer plano tras {timeout}s.")
             return False
         sleep(poll)
         waited += poll
@@ -1830,6 +1833,224 @@ def _add_wait_options(sub_parser) -> None:
                             help="con --wait-game: segundos extra para llegar a la escena antes de medir")
 
 
+# --------------------------------------------------------------------------
+# Conexion con el celu y probe (matriz de capacidades, solo lectura)
+# --------------------------------------------------------------------------
+
+NO_DEVICE_HELP = (
+    "No hay ningun celu conectado por adb (o se desconecto).\n"
+    "  1) Mira que diga 'connected' con:  adb devices\n"
+    "  2) Si no aparece: Ajustes > Opciones de desarrollador > Depuracion inalambrica,\n"
+    "     y volve a hacer:  adb connect IP:PUERTO  (el puerto cambia cada vez; si se reinicio\n"
+    "     Termux hay que reconectar).\n"
+    "  3) Recien ahi, repeti el comando."
+)
+
+# Comandos que no hablan con el celu.
+OFFLINE_COMMANDS = {"report", "sync", "session-report"}
+
+
+def adb_online(adb) -> bool:
+    """True si el celu responde a un comando trivial. Distingue 'adb desconectado' de 'el juego no esta'."""
+    try:
+        rc, out = adb.shell("echo ft_ok", timeout=15)
+    except SystemExit:
+        raise
+    return rc == 0 and "ft_ok" in out
+
+
+PROBE_STATES = ("ok", "permission_denied", "unsupported", "empty", "wrong_format", "error")
+_DENIED = ("permission denied", "permission denial", "securityexception", "not allowed")
+_UNSUPPORTED = ("not found", "unknown command", "no shell command implementation",
+                "can't find service", "no such file", "unknown option", "not supported")
+
+
+def classify_probe(rc: int, text: str, parser: Optional[Callable[[str], object]] = None) -> str:
+    """Estado cerrado de una sonda. `parser` valida el formato: si devuelve vacio, es wrong_format."""
+    low = (text or "").lower()
+    if rc == 124:
+        return "error"
+    if any(k in low for k in _DENIED):
+        return "permission_denied"
+    if any(k in low for k in _UNSUPPORTED):
+        return "unsupported"
+    if rc != 0:
+        return "error"
+    if not (text or "").strip():
+        return "empty"
+    if parser is not None and not parser(text):
+        return "wrong_format"
+    return "ok"
+
+
+def _parse_thermal_temps(text: str) -> List[Dict[str, object]]:
+    items = []
+    for m in re.finditer(r"Temperature\{mValue=(-?[\d.]+), mType=(\d+), mName=([^,}]+)", text):
+        items.append({"name": m.group(3).strip(), "type": int(m.group(2)), "celsius": float(m.group(1))})
+    return items
+
+
+def _parse_fixed_perf(text: str) -> bool:
+    return "set-fixed-performance-mode-enabled" in text
+
+
+def _parse_game_manager(text: str) -> bool:
+    return "GameManagerService" in text
+
+
+def _parse_nonempty_lines(text: str) -> bool:
+    return bool(text.strip())
+
+
+OEM_PROPS = {
+    "ro.build.version.oneui": "Samsung One UI",
+    "ro.miui.ui.version.name": "Xiaomi MIUI",
+    "ro.mi.os.version.name": "Xiaomi HyperOS",
+    "ro.build.version.opporom": "OPPO ColorOS",
+    "ro.build.version.oplusrom": "OPPO/OnePlus/realme OxygenOS/ColorOS",
+    "ro.vivo.os.version": "vivo Funtouch/OriginOS",
+    "ro.build.version.emui": "Huawei EMUI",
+    "ro.magic.version": "Honor MagicOS",
+    "ro.build.version.realmeui": "realme UI",
+    "ro.transsion.os.version": "Transsion (Infinix/Tecno/itel)",
+}
+
+# Propiedades que se guardan; el resto del getprop (serie, IMEI, etc.) no se guarda.
+PROBE_PROPS = (
+    "ro.product.manufacturer", "ro.product.brand", "ro.product.model", "ro.product.device",
+    "ro.build.version.release", "ro.build.version.sdk", "ro.build.version.security_patch",
+    "ro.soc.manufacturer", "ro.soc.model", "ro.board.platform", "ro.hardware",
+    "ro.product.cpu.abi", "ro.surface_flinger.max_frame_buffer_acquired_buffers",
+) + tuple(OEM_PROPS)
+
+# (nombre, comando, parser de formato). Todas son de solo lectura.
+PROBES = (
+    ("props", "getprop", lambda t: bool(re.search(r"\[ro\.product\.model\]", t))),
+    ("display", "dumpsys display", lambda t: bool(re.findall(r"\bfps=\d", t))),
+    ("game_manager", "dumpsys game", _parse_game_manager),
+    ("game_cmd", "cmd game help", _parse_nonempty_lines),
+    ("game_overlay", "device_config list game_overlay", None),
+    ("thermal_service", "dumpsys thermalservice", lambda t: bool(_parse_thermal_temps(t))),
+    ("thermal_sysfs", "cat /sys/class/thermal/thermal_zone0/temp", lambda t: t.strip().lstrip("-").isdigit()),
+    ("cpu_freq", CPU_FREQ_CMD, lambda t: bool(parse_cpu_freqs(t))),
+    ("psi_memory", "cat /proc/pressure/memory", lambda t: bool(parse_pressure(t))),
+    ("top", "top -b -n 1 -m 3", lambda t: "PID" in t or "%cpu" in t.lower()),
+    ("timestats", "dumpsys SurfaceFlinger --timestats -dump", _parse_nonempty_lines),
+    ("power_cmd", "cmd power help", _parse_fixed_perf),
+    ("battery", "dumpsys battery", lambda t: "level:" in t),
+)
+
+
+def run_probe(adb) -> Dict[str, object]:
+    """Corre todas las sondas y devuelve la matriz de capacidades con evidencia."""
+    caps: Dict[str, Dict[str, object]] = {}
+    raw: Dict[str, str] = {}
+    for name, cmd, parser in PROBES:
+        rc, text = adb.shell(cmd, timeout=40)
+        raw[name] = text
+        caps[name] = {
+            "state": classify_probe(rc, text, parser),
+            "rc": rc,
+            "evidence": "\n".join(text.strip().splitlines()[:12])[:1200],
+        }
+    props = {}
+    for m in re.finditer(r"\[([^\]]+)\]: \[([^\]]*)\]", raw.get("props", "")):
+        if m.group(1) in PROBE_PROPS:
+            props[m.group(1)] = m.group(2)
+    caps["props"]["evidence"] = "(solo propiedades seleccionadas, ver 'props')"
+    oem = sorted({label for key, label in OEM_PROPS.items() if props.get(key)})
+    rates = sorted({round(float(x)) for x in re.findall(r"\bfps=(\d+(?:\.\d+)?)", raw.get("display", ""))})
+    freqs = parse_cpu_freqs(raw.get("cpu_freq", ""))
+    cores = [l for l in raw.get("cpu_freq", "").splitlines() if re.match(r"^cpu\d+\s+\d+\s+\d+", l.strip())]
+    max_by_core = [int(l.split()[2]) // 1000 for l in cores]
+    thermal = _parse_thermal_temps(raw.get("thermal_service", ""))
+    sdk = props.get("ro.build.version.sdk", "")
+    sdk_i = int(sdk) if sdk.isdigit() else None
+    return {
+        "schema": 1,
+        "when": dt.datetime.now().isoformat(timespec="seconds"),
+        "device": {
+            "manufacturer": props.get("ro.product.manufacturer", ""),
+            "brand": props.get("ro.product.brand", ""),
+            "model": props.get("ro.product.model", ""),
+            "android": props.get("ro.build.version.release", ""),
+            "sdk": sdk,
+            "security_patch": props.get("ro.build.version.security_patch", ""),
+            "soc": props.get("ro.soc.model") or props.get("ro.board.platform", ""),
+            "soc_maker": props.get("ro.soc.manufacturer", ""),
+            "hardware": props.get("ro.hardware", ""),
+            "abi": props.get("ro.product.cpu.abi", ""),
+            "oem_layer": oem,
+            "refresh_rates_hz": rates,
+            "cpu_max_mhz_by_core": max_by_core,
+            "cpu_clusters": len(set(max_by_core)),
+            "thermal_sensors": sorted({t["name"] for t in thermal}),
+        },
+        "levers": {
+            "game_mode_interventions": _ok_if(sdk_i is not None and sdk_i >= 33 and caps["game_cmd"]["state"] == "ok",
+                                              sdk_i is not None and sdk_i >= 31 and caps["game_cmd"]["state"] == "ok"),
+            "fps_throttle_api": "expected" if sdk_i is not None and sdk_i >= 33 else "not_expected",
+            "fixed_performance_mode": "available" if caps["power_cmd"]["state"] == "ok" else "not_available",
+        },
+        "capabilities": caps,
+        "props": props,
+        "cpu_freq_now": freqs,
+    }
+
+
+def _ok_if(full: bool, partial: bool) -> str:
+    return "expected" if full else ("partial" if partial else "not_expected")
+
+
+def format_probe(result: Dict[str, object]) -> str:
+    d = result["device"]
+    lines = [
+        "Dispositivo:",
+        f"  {d['manufacturer']} {d['model']} | Android {d['android']} (API {d['sdk']}) | parche {d['security_patch'] or '?'}",
+        f"  Chip: {d['soc'] or d['hardware'] or '?'} ({d['soc_maker'] or 'fabricante no informado'}) | nucleos: "
+        f"{len(d['cpu_max_mhz_by_core'])} en {d['cpu_clusters']} grupo(s) de frecuencia {d['cpu_max_mhz_by_core']}",
+        f"  Capa del fabricante: {', '.join(d['oem_layer']) or 'no detectada (puede ser Android casi puro)'}",
+        f"  Tasas de refresco: {d['refresh_rates_hz'] or 'no detectadas'} Hz",
+        "",
+        "Capacidades (lo que el shell puede leer aca):",
+    ]
+    labels = {
+        "props": "propiedades del sistema", "display": "pantalla / refresco", "game_manager": "Game Manager",
+        "game_cmd": "comando `cmd game`", "game_overlay": "game_overlay (device_config)",
+        "thermal_service": "temperaturas (thermalservice)", "thermal_sysfs": "temperaturas (sysfs)",
+        "cpu_freq": "frecuencias de CPU", "psi_memory": "presion de memoria (PSI)", "top": "`top` (CPU por proceso)",
+        "timestats": "FPS (timestats)", "power_cmd": "`cmd power` (modo fijo)", "battery": "bateria",
+    }
+    names = {"ok": "OK", "permission_denied": "SIN PERMISO", "unsupported": "NO EXISTE", "empty": "VACIO",
+             "wrong_format": "FORMATO DISTINTO", "error": "ERROR"}
+    for key, info in result["capabilities"].items():
+        lines.append(f"  [{names[info['state']]:>16}] {labels.get(key, key)}")
+    lv = result["levers"]
+    lines += [
+        "",
+        "Palancas (hipotesis segun version y comandos; se confirman midiendo, no con esto):",
+        f"  Game Mode con intervenciones: {lv['game_mode_interventions']}",
+        f"  Tope de FPS por API (Android 13+): {lv['fps_throttle_api']}",
+        f"  Modo de rendimiento fijo: {lv['fixed_performance_mode']}",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_probe(adb, args, out: Path) -> int:
+    result = run_probe(adb)
+    print(format_probe(result))
+    folder = out / "probe" / _stamp()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "probe.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nGuardado en {folder / 'probe.json'}")
+    print("(No incluye numero de serie ni otros identificadores: solo propiedades de modelo, chip y version.)")
+    states = {i["state"] for i in result["capabilities"].values()}
+    if "ok" not in states:
+        print("AVISO: ninguna sonda respondio bien. Revisa la conexion con `adb devices`.")
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ft_lab", description="FrameTuner Lab - Fase 0")
     p.add_argument("--serial", help="serie del dispositivo (adb -s)")
@@ -1839,6 +2060,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sync", action="store_true",
                    help="al terminar el comando, subir lab_out/ a la rama lab-results del repo")
     sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("probe", help="que puede leer/hacer el shell en ESTE celu (solo lectura, sirve en cualquier Android)")
+    s.set_defaults(func=cmd_probe)
 
     s = sub.add_parser("info", help="datos del celu y soporte de Game Mode")
     s.add_argument("package", nargs="?", help="paquete del juego (opcional)")
@@ -1942,6 +2166,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     out = Path(args.out)
     adb = Adb(args.serial, args.adb)
     try:
+        if args.command not in OFFLINE_COMMANDS and not adb_online(adb):
+            print(NO_DEVICE_HELP)
+            return 3
         code = args.func(adb, args, out)
         if args.sync and args.command != "sync":
             remote = default_remote()
